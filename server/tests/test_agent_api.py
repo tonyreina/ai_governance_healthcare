@@ -2094,7 +2094,13 @@ async def test_wrong_secret_rows_are_bounded_per_token_across_every_source() -> 
 async def test_wrong_secret_rows_are_bounded_overall() -> None:
     from app.agent_limits import ROWS_PER_KIND_OVERALL
 
-    async with running(agent_max_active_tokens=1000) as client:
+    async with running(
+        agent_max_active_tokens=1000,
+        # One window must outlast the loop, as in the test above (#260): at the
+        # default 60 seconds a slow runner crossed a boundary, the budget reset, and
+        # twice the cap was written (PR #282, run 49756223459).
+        rate_limit_window_seconds=3600,
+    ) as client:
         tokens = [await mint(client, ALICE) for _ in range(ROWS_PER_KIND_OVERALL + 40)]
         async with AsyncClient(
             transport=ASGITransport(app=client.app), base_url="http://api.test"
@@ -2116,7 +2122,10 @@ async def test_a_flood_of_wrong_secrets_cannot_starve_the_holders_own_refusals()
     budget of its own, whatever the wrong-secret flood has used up."""
     from app.agent_limits import ROWS_PER_KIND_OVERALL
 
-    async with running(agent_max_active_tokens=1000) as client:
+    async with running(
+        agent_max_active_tokens=1000,
+        rate_limit_window_seconds=3600,  # one window for the whole loop (#260)
+    ) as client:
         tokens = [await mint(client, ALICE) for _ in range(ROWS_PER_KIND_OVERALL + 10)]
         mine = await mint(client, BOB)
         async with as_user(client, BOB) as session:

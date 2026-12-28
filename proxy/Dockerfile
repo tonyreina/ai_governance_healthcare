@@ -20,16 +20,19 @@
 # official image for building Caddy and carries Go 1.27.2. Revert to the plain
 # official binary (drop this stage and the COPY --from below) once an official
 # caddy:2 is built with a fixed Go; the image scan says when.
-FROM caddy:2-builder@sha256:c4cd20eaa0b69112fd5d4f721ffc9671687e1d5d0b155c8620cf7546dbef94c0 AS caddy-build
-ARG CADDY_VERSION=v2.11.7
+FROM caddy:2-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS caddy-build
+ARG CADDY_VERSION=v2.11.9
 # golang.org/x/net is raised for the same reason: v0.59.0, which v2.11.7 uses, has
 # a HIGH fix pending in its HTTP/2 code (CVE-2026-78669, fixed in v0.60.0). xcaddy
 # cannot pin a dependency, so this is Caddy's documented build from source: the
-# standard modules, the release, and the one raised dependency, nothing added.
-ARG X_NET_VERSION=v0.60.0
-# github.com/go-jose/go-jose/v4 is raised the same way: v4.1.5, which Caddy uses, has
-# a HIGH denial of service in its JWK parsing (CVE-2026-116587, fixed in v4.1.6).
-ARG GO_JOSE_VERSION=v4.1.6
+# standard modules, the release, and the raised dependencies, nothing added.
+# Raised again to v0.64.0 for two HIGH denials of service, in its html package
+# (CVE-2026-78661, fixed in v0.62.0) and its HTTP code (CVE-2026-97044, fixed in
+# v0.64.0), which Caddy v2.11.9 still pins at v0.60.0 (D-110).
+ARG X_NET_VERSION=v0.64.0
+# github.com/klauspost/compress is raised the same way: v1.20.1, which Caddy uses
+# for zstd, has a HIGH fix pending (CVE-2026-116591, fixed in v1.20.2) (D-110).
+ARG KLAUSPOST_COMPRESS_VERSION=v1.20.2
 WORKDIR /src
 RUN printf '%s\n' \
       'package main' \
@@ -37,19 +40,22 @@ RUN printf '%s\n' \
       'import _ "github.com/caddyserver/caddy/v2/modules/standard"' \
       'func main() { caddycmd.Main() }' > main.go \
  && go mod init caddy \
- && go get "github.com/caddyserver/caddy/v2@$CADDY_VERSION" "golang.org/x/net@$X_NET_VERSION" "github.com/go-jose/go-jose/v4@$GO_JOSE_VERSION" \
+ && go get "github.com/caddyserver/caddy/v2@$CADDY_VERSION" "golang.org/x/net@$X_NET_VERSION" "github.com/klauspost/compress@$KLAUSPOST_COMPRESS_VERSION" \
  && go mod tidy \
  && CGO_ENABLED=0 go build -trimpath -ldflags "-w -s" -o /usr/bin/caddy .
 
-FROM caddy:2@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
+FROM caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
 
 COPY --from=caddy-build /usr/bin/caddy /usr/bin/caddy
 
-# The base image's Alpine has fixed brotli-libs (CRITICAL, CVE-2026-111497) and
-# curl (HIGH, CVE-2026-92392) packages that the official image has not rebuilt with
-# yet. Only these are upgraded, so the rest of the image stays what its digest pins.
-# Drop this once the pinned caddy:2 carries them; the image scan says when.
-RUN apk upgrade --no-cache brotli-libs curl libcurl
+# The base image's Alpine has fixed packages that the official image has not
+# rebuilt with yet: brotli-libs (CRITICAL, CVE-2026-111497) and curl (HIGH,
+# CVE-2026-92392) (D-107); busybox, its sh and ssl_client (HIGH, CVE-2026-124747),
+# and OpenSSL's libraries (HIGH, CVE-2026-107494) (D-110). Only these are
+# upgraded, so the rest of the image stays what its digest pins. Drop a name once
+# the pinned caddy:2 carries its fix; the image scan says when.
+RUN apk upgrade --no-cache brotli-libs curl libcurl \
+      busybox busybox-binsh ssl_client libcrypto3 libssl3
 
 COPY proxy/Caddyfile /etc/caddy/Caddyfile
 

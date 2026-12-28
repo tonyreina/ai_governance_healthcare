@@ -99,7 +99,9 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: server/pyproject.toml
+          cache-dependency-path: |
+            server/pyproject.toml
+            server/requirements.txt
 
       # Every sentence that asserts a security property is quoted where it is made
       # and backed by a test CI runs.
@@ -120,7 +122,8 @@ jobs:
 
       # Every ARN the docs show for the audience starts the API (#51, #62). It reads
       # every page and needs no database, so a docs-only change is checked by it here.
-      - run: pip install -e "server[dev]"
+      # Installed from the lock the image ships, never the newest in range (D-109).
+      - run: scripts/ci_install_locked.sh server
         if: ${{ !cancelled() }}
       - name: every ARN the docs show starts the API
         if: ${{ !cancelled() }}
@@ -261,9 +264,13 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: server/pyproject.toml
+          cache-dependency-path: |
+            server/pyproject.toml
+            server/requirements.txt
+            mcp/requirements.txt
 
-      - run: pip install -e "server[dev]"
+      # The packages the images ship, from their locks, not the newest in range (D-109).
+      - run: scripts/ci_install_locked.sh server
 
       # The merge-parity test runs the browser's own deepMerge under node.
       - run: node --version
@@ -287,7 +294,7 @@ jobs:
       # real service in front of the real API on this PostgreSQL, and every guard broken
       # in a copy and noticed. No network is used: the service is called on loopback.
       - if: ${{ matrix.suite == 'mcp' }}
-        run: pip install -e "mcp[dev]"
+        run: scripts/ci_install_locked.sh mcp
       - name: pytest, the MCP service
         if: ${{ matrix.suite == 'mcp' }}
         working-directory: mcp

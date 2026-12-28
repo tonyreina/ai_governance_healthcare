@@ -4125,3 +4125,102 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
   request of 2026-11-03.
 - Enforced by: `tests/test_proxy_image.py` (`pixi run test-proxy-image`) for
   go-jose; the image scan for the Alpine packages.
+
+### D-108 The MCP log says what a flood dropped even when nothing follows it
+
+- Status: Accepted (the owner's request of 2026-12-27 to fix the failing pull
+  requests; extends the log bound of C-141 and does not supersede it).
+- `docs/mcp.md` says "the count of dropped lines is logged when the flood ends",
+  but the count rode only on the next record written. A flood that ended
+  before the bucket refilled had no next record, so the count was never said.
+  CI saw it: the flood test found no "records dropped" line on a runner fast
+  enough to finish the flood inside one refill.
+- **What changed:** `chai_mcp.logs.Bound` still notes the count on the next record,
+  and also writes it on a line of its own (fixed words and a number, past the
+  filters) once `QUIET_SECONDS` (1 s) pass after a drop with nothing written, and
+  when the app's lifespan shutdown completes (`chai_mcp.asgi`, `flush_dropped`).
+  At most one line more a second, so the log stays bounded.
+- **Rejected:** flushing in the handler's `close` or with `atexit` (uvicorn
+  re-raises SIGTERM once it has shut down, so a stopped container never runs
+  either: measured, the count was still lost); only the timer (a service
+  stopped within a second of a flood would lose the count); loosening the test
+  to accept a missing count (the sentence in the docs would stay false).
+- Source: the `server (mcp, PostgreSQL 18)` job on PR #283 (run 50466644510); the
+  owner's request of 2026-12-27.
+- Enforced by:
+  `mcp/tests/test_mcp_abuse.py::test_a_flood_that_ends_in_silence_still_says_what_it_lost`,
+  `::test_a_stopping_service_says_what_it_dropped`, and
+  `::test_a_flood_of_bad_requests_is_a_bounded_amount_of_log` (every request
+  written or counted, in the real process); a mutant for each mechanism in
+  `mcp/tests/test_mcp_mutations.py`.
+
+### D-109 CI tests the packages the images ship, installed from their locks
+
+- Status: Accepted (the owner's instruction of 2026-12-27, "switch CI to
+  install the locked requirements").
+- CI installed each package with `pip install -e "<dir>[dev]"`, which resolves
+  the newest release in the `pyproject.toml` range. The images install the
+  hash-pinned `requirements.txt`. So the tests ran on packages no image shipped:
+  `mcp` 2.4 reached CI, and broke three MCP tests, while the image held 2.3.0.
+- **What changed:** every CI install goes through
+  `scripts/ci_install_locked.sh <dir>`: the lock by hash, then the project and
+  its test tools, then the lock again (so a test tool cannot move a locked
+  package), then `pip check`. The `pip` cache key includes the locks. A new
+  release now reaches CI only as a Dependabot change to a lock, the same change
+  that reaches the image.
+- **Rejected:** the lock as a pip constraints file (pip turns hash checking on
+  for the whole install, and an editable project has no file to hash);
+  a second, dev lock per package (a third copy of the runtime pins to keep in
+  step, for the test tools only); leaving CI on the ranges to hear of new
+  releases early (that is Dependabot's job, and a red check on every PR that
+  changes nothing is the cost #285 paid).
+- **Not locked:** the test tools (pytest, pytest-asyncio) still resolve within
+  their ranges. They are not shipped, and `pip check` fails if one cannot live
+  with the lock.
+- **With two directories** (the MCP leg installs `server`, then `mcp`), the
+  later lock wins a package both pin. The pins agree today; if a Dependabot
+  group moves one, `pip check` fails rather than hiding the conflict.
+- Source: the `server (mcp, PostgreSQL 18)` failures on the Dependabot PRs
+  (run 50466644510); the owner's instruction of 2026-12-27.
+- Enforced by: `tests/test_workflows.py` (`pixi run test-workflows`), which
+  fails if a step in `test.yml` runs `pip install` directly, if a job runs
+  pytest in `server/` or `mcp/` without installing that directory's lock, or if
+  the script loses a step of the sequence, hash checking or `set -euo pipefail`,
+  each shown by a mutation.
+
+### D-110 The proxy is raised again by name, and its tests run the Caddy it ships
+
+- Status: Accepted (the owner's request of 2026-12-27 to watch #285's checks
+  until they pass; extends D-72 and D-107, supersedes neither).
+- Once the Python base image was fixed, the image scan reached the proxy and
+  failed there: busybox, busybox-binsh and ssl_client (HIGH, CVE-2026-124747) and
+  libcrypto3 and libssl3 (HIGH, CVE-2026-107494) in its Alpine; Go 1.27.3,
+  `golang.org/x/net` v0.60.0 (HIGH, CVE-2026-78661 and CVE-2026-97044) and
+  `github.com/klauspost/compress` v1.20.1 (HIGH, CVE-2026-116591) in its Caddy.
+  The newest official `caddy:2` (v2.11.9) fixes none of the modules or Alpine
+  packages; the newest `caddy:2-builder` carries Go 1.27.5.
+- **What changed:** both Caddy digests are raised (`proxy/Dockerfile` and the
+  three uses in `compose.yaml`) and the build follows v2.11.9; the build raises
+  `x/net` to v0.64.0 and `klauspost/compress` to v1.20.2 the way D-72 raises
+  `x/net`; the runtime stage's `apk upgrade` names the five packages as well.
+  The go-jose raise of D-107 is dropped, as D-107 said it would be: Caddy
+  v2.11.9 requires v4.1.6 itself, so v4.1.5 no longer builds, and its mutation
+  goes with it. The check that the binary carries v4.1.6 stays.
+- **The tests ran a different Caddy.** `tests/test_proxy_identity.py` started
+  the bare `caddy:2` tag, so CI tested the newest Caddy of the day, not the one
+  compose.yaml pins. v2.11.9 refuses an over-size body before it dials the
+  upstream, where v2.11.7 streamed it and cut it off at the cap; only CI saw it.
+  The checks now run the digest compose.yaml pins, and the body-cap check
+  accepts either refusal (413 or a closed connection, the upstream never
+  reached or cut off at the cap). A Caddy without the cap still fails it.
+- **Rejected:** a `.trivyignore` entry and a full `apk upgrade` (as in D-107);
+  holding the base at the old digest (the Go and Alpine fixes are in the new
+  one); asserting only the stricter v2.11.9 behavior (the cap is the guarantee,
+  not how a release enforces it).
+- **Revert when** the pinned `caddy:2` carries the fixed packages (drop their
+  names) and modules (drop their raises); the image scan says when.
+- Source: the image scan and stack job on #285 (runs 52234095839,
+  52234095747); the owner's request of 2026-12-27.
+- Enforced by: `tests/test_proxy_image.py` (`pixi run test-proxy-image`) for
+  the module versions in the built binary; the image scan for the Alpine
+  packages; `tests/test_proxy_identity.py` and its mutation suite for the cap.

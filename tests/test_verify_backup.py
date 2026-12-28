@@ -739,7 +739,13 @@ def main() -> int:
 
     print("make restore asks before overwriting a live database")
     sink = Path(tempfile.mkdtemp(prefix="chai-sink-")) / "sink.sh"
-    sink.write_text('#!/bin/sh\ncat > /dev/null\necho "CALLED $*" >> "$SINK_LOG"\n')
+    # It answers a restore-point mark as psql would; everything else gets nothing.
+    sink.write_text(
+        "#!/bin/sh\ninput=$(cat)\n"
+        'case "$input" in *restore_point*)'
+        ' echo \'{"point": 1, "reaches": 0}\' ;; esac\n'
+        'echo "CALLED $*" >> "$SINK_LOG"\n'
+    )
     sink.chmod(0o755)
     log = sink.parent / "calls.log"
     plain = sink.parent / "d.sql.gz"
@@ -756,8 +762,9 @@ def main() -> int:
             env={**os.environ, "SINK_LOG": str(log)},
         )  # fmt: skip
         # A restore reads the live database's purges first (#116), then restores, then
-        # reports what is past its retention period (#57): three calls. The ledger it
-        # read is empty, so there is nothing to re-apply.
+        # marks a restore point (D-115), then reports what is past its retention period
+        # (#57): four calls. The ledger it read is empty, so there is nothing to
+        # re-apply.
         return done, log.read_text().count("CALLED")
 
     done, calls = restore("")
@@ -775,7 +782,7 @@ def main() -> int:
     done, calls = restore("YES\n")
     check(
         "typing YES proceeds",
-        done.returncode == 0 and calls == 3,
+        done.returncode == 0 and calls == 4,
         f"exit {done.returncode}, calls {calls}: {done.stderr[-200:]}",
     )
     last = (log.read_text().splitlines() or [""])[-1]
@@ -798,7 +805,7 @@ def main() -> int:
     done, calls = restore("", "CONFIRM=YES")
     check(
         "CONFIRM=YES proceeds for automation, without a prompt",
-        done.returncode == 0 and calls == 3,
+        done.returncode == 0 and calls == 4,
     )
     shutil.rmtree(sink.parent, ignore_errors=True)
 

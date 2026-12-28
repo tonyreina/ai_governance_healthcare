@@ -1115,7 +1115,7 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
 - **Enforced by:**
   `tests/test_purge_ledger.py::the mistaken content is gone again`
   `tests/test_purge_ledger.py::work written after the restore is untouched`
-  `tests/test_purge_ledger.py::capture, then the restore, then reapply`
+  `tests/test_purge_ledger.py::capture, then the restore, then mark, then reapply`
 
 ### C-76 A translated warning is shown only once someone has reviewed it
 
@@ -2505,3 +2505,22 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
   `tests/test_upgrade_db_stack.py::cleanup without YES deletes nothing`
   `tests/test_upgrade_db_stack.py::cleanup refuses while PostgreSQL {new} has no live cluster`
   `tests/test_upgrade_db.py::the steps run in the documented order`
+
+### C-146 A re-applied purge reaches only what the restore brought back
+
+- **Claim:** After `make restore`, re-applying a purge touches only revisions and
+  audit entries at or below the restore point marked right after the dump was
+  loaded, and within the purge's reach. Work written after the restore is not
+  redacted, even when it reuses a number the purge covered, and no timestamp is
+  compared, so a stepped clock changes nothing (D-115, R-53). The window between
+  loading the dump and marking the point is stated, not closed.
+- **Asserted in:** `docs/privacy.md` — "Re-applying touches nothing past it, so work written after the restore is never redacted"
+- **Asserted in:** `docs/privacy.md` — "No clock is consulted, so a server clock that was stepped does not change what is purged."
+- **Status:** enforced
+- **Enforced by:**
+  `tests/test_purge_ledger.py::work written after the restore is untouched`
+  `tests/test_purge_ledger.py::without the restore point it would destroy that new entry (mutation)`
+  `tests/test_purge_ledger.py::the mistaken content is gone again`
+  `tests/test_purge_ledger.py::the audit log is redacted again`
+  `tests/test_purge_ledger.py::re-apply refuses when no restore point was marked`
+  `tests/test_purge_ledger.py::a failed mark stops it before the re-apply`

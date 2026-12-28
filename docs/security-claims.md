@@ -108,7 +108,7 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
 - **Claim:** Postgres sits on an `internal: true` network and publishes no port.
 - **Asserted in:** `docs/self-hosting.md` — "on an `internal: true` network with
   no route off the host at all"
-- **Asserted in:** `docs/self-hosting.md` — "PostgreSQL 18, on a network with no route off the host"
+- **Asserted in:** `docs/self-hosting.md` — "PostgreSQL 19, on a network with no route off the host"
 - **Status:** enforced
 - **Enforced by:**
   `tests/test_compose_isolation.py::an internal network made routable is noticed`
@@ -909,6 +909,7 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
 - **Status:** enforced
 - **Enforced by:**
   `tests/test_verify_backup.py::a good encrypted dump verifies`
+  `tests/test_verify_backup.py::a dump with GRANTs to the serving role verifies`
   `tests/test_verify_backup.py::a dump that restores without the append-only triggers fails`
   `tests/test_verify_backup.py::a dump whose rules' history trigger is disabled fails`
   `tests/test_verify_backup.py::a dump whose rules differ from their history's last change fails`
@@ -2480,3 +2481,27 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
   `tests/test_workflows.py::a workflow-level paths-ignore on pull_request is noticed`
   `tests/test_ci_changes.py::a push is never docs-only`
   `tests/test_ci_changes.py::HEAVY_DOCS is exactly the documents a heavy suite reads`
+
+### C-145 A PostgreSQL upgrade keeps the data, the serving role and the password rule
+
+- **Claim:** `make upgrade-db` keeps the dump it restores encrypted and mode 600;
+  moves nothing on the volume until that dump has restored into the new major;
+  and leaves every row as it was, the append-only triggers firing, the restricted
+  serving role logging in with its own password, and remote connections refused
+  without a scram-sha-256 password (the `pg_hba` rule an in-place `pg_upgrade`
+  drops, D-112). Rollback and cleanup each ask for `YES`, and cleanup refuses while
+  the pinned major has no live cluster (R-81).
+- **Asserted in:** `docs/self-hosting.md` — "encrypted like `make backup`'s, mode 600"
+- **Asserted in:** `docs/self-hosting.md` — "Up to here, nothing on the volume has changed"
+- **Asserted in:** `docs/self-hosting.md` — "that the serving role is unchanged, and that remote connections still need a scram-sha-256 password"
+- **Asserted in:** `docs/self-hosting.md` — "and refuses while the pinned major has no live cluster"
+- **Status:** enforced
+- **Enforced by:**
+  `tests/test_upgrade_db_stack.py::the dump it restored is kept, encrypted, mode 600`
+  `tests/test_upgrade_db_stack.py::every row is as it was`
+  `tests/test_upgrade_db_stack.py::the append-only trigger still refuses a rewrite of the log`
+  `tests/test_upgrade_db_stack.py::the serving role logs in from the data network with its own password`
+  `tests/test_upgrade_db_stack.py::and a wrong password is refused (the scram-sha-256 rule is there)`
+  `tests/test_upgrade_db_stack.py::cleanup without YES deletes nothing`
+  `tests/test_upgrade_db_stack.py::cleanup refuses while PostgreSQL {new} has no live cluster`
+  `tests/test_upgrade_db.py::the steps run in the documented order`

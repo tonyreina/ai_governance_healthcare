@@ -26,7 +26,7 @@ POSTGRES_DB   ?= chai
 HTTP_PORT     ?= 8080
 
 .DEFAULT_GOAL := help
-.PHONY: help env preflight doctor up dev down logs ps config build-app shell psql backup backup-plaintext restore reapply-purges dispose agent-tokens verify-backup subject-access phi-scan prune check-isolation lock lock-mcp
+.PHONY: help env preflight doctor up dev down logs ps config build-app shell psql backup backup-plaintext restore reapply-purges dispose agent-tokens verify-backup upgrade-db upgrade-db-rollback upgrade-db-cleanup subject-access phi-scan prune check-isolation lock lock-mcp
 
 help:  ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -212,6 +212,18 @@ lock-mcp:  ## Regenerate mcp/requirements.txt (hash-pinned) from mcp/pyproject.t
 # tables, the rows and the append-only triggers survived. Default: the newest dump.
 verify-backup:  ## Restore the newest backup (or FILE=...) into a throwaway database and check it
 	@BACKUP_DIR="$(BACKUP_DIR)" python3 scripts/verify_backup.py $(FILE)
+
+# Moving the database volume to the PostgreSQL major compose.yaml pins (R-81, D-112).
+# The logic is scripts/upgrade_db.py, so its order of steps can be tested. Each asks
+# for YES (CONFIRM=YES for automation), like restore and prune.
+upgrade-db:  ## Move the database to the pinned PostgreSQL major (dump, verify, restore; old cluster kept)
+	@COMPOSE="$(COMPOSE)" BACKUP_DIR="$(BACKUP_DIR)" python3 scripts/upgrade_db.py run
+
+upgrade-db-rollback:  ## Put back the cluster upgrade-db set aside (writes made since are not carried back)
+	@COMPOSE="$(COMPOSE)" python3 scripts/upgrade_db.py rollback
+
+upgrade-db-cleanup:  ## Delete what upgrade-db set aside, once satisfied (DESTRUCTIVE)
+	@COMPOSE="$(COMPOSE)" python3 scripts/upgrade_db.py cleanup
 
 # The logic is scripts/check_isolation.py, so it can be tested and so it exits
 # non-zero on a failure. It used to be shell that printed what it found and ended

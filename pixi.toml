@@ -162,6 +162,10 @@ test-data-scope = "python tests/test_data_scope.py"
 # `make verify-backup` restores a dump into a throwaway PostgreSQL and checks the
 # guarantees survived; `make restore` asks first (#52). Needs Docker and gpg.
 test-verify-backup = "python tests/test_verify_backup.py"
+# `make upgrade-db` (R-81): its decisions and order of steps with no Docker, each
+# shown failing by a mutation; and end to end on a real volume of the previous major.
+test-upgrade-db = "python tests/test_upgrade_db.py"
+test-upgrade-db-stack = "python tests/test_upgrade_db_stack.py"
 # What is running and how we learn it is vulnerable: locked, hashed, digest-pinned,
 # watched, and a policy for reports (#37). The image build needs Docker.
 test-supply-chain = "python tests/test_supply_chain.py"

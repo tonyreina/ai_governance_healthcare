@@ -209,6 +209,10 @@ jobs:
       # `make doctor` reads docker's answers correctly, including the role checks.
       - run: pixi run test-doctor
 
+      # `make upgrade-db`'s order of steps: nothing moves before the dump restores into
+      # the new major, and each check after the restore can fail it (R-81, mutations).
+      - run: pixi run test-upgrade-db
+
       # The Croissant example publishes no named people by default.
       - run: pixi run test-croissant
 
@@ -244,7 +248,7 @@ jobs:
       postgres:
         # The major version compose.yaml pins. test_workflows.py fails if the two
         # drift, because a test against the wrong Postgres proves nothing.
-        image: postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+        image: postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: chai_test
@@ -565,6 +569,12 @@ jobs:
       # `make restore` asking before it overwrites anything (#52).
       - name: backups restore
         run: pixi run test-verify-backup
+
+      # `make upgrade-db` on a real volume of the previous major: every row moved, the
+      # serving role's password and the scram-sha-256 rule kept, the old cluster set
+      # aside, rollback and cleanup (R-81, D-112).
+      - name: upgrade-db
+        run: pixi run test-upgrade-db-stack
 
       # What `docker build` uploads to the daemon: no .env, backups, .git or PDF.
       - name: build contexts

@@ -54,9 +54,10 @@ services:
     # its on-disk format: moving one major to the next under a live volume makes
     # the cluster unreadable and needs pg_upgrade or a dump/restore. A floating
     # tag would make that happen by surprise on some unrelated
-    # `docker compose pull`. PostgreSQL 18 since D-94.
+    # `docker compose pull`. PostgreSQL 19 since D-112; `make upgrade-db` moves
+    # a volume from the previous major (R-81).
     logging: *default-logging
-    image: postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+    image: postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
     restart: unless-stopped
 
     # Container baseline (#50). The cluster's entrypoint starts as root and drops
@@ -90,8 +91,8 @@ services:
       # alone; only `docker compose down -v` destroys this one. See the
       # `volumes:` block at the bottom.
       #
-      # Mounted at /var/lib/postgresql, the layout the PostgreSQL 18 image
-      # expects (D-94). The image's default PGDATA is /var/lib/postgresql/18/docker,
+      # Mounted at /var/lib/postgresql, the layout the PostgreSQL 18+ images
+      # expect (D-94). The image's default PGDATA is /var/lib/postgresql/19/docker,
       # a subdirectory of the mount named for the major version, so no PGDATA is
       # set here, and a bind mount's lost+found does not get in initdb's way. Its
       # entrypoint refuses to start if anything is mounted at the old

@@ -329,7 +329,7 @@ trigger refusing to rewrite history:
 
 ```bash
 docker run -d --name chai-test-db -p 55432:5432 \
-  -e POSTGRES_PASSWORD=test -e POSTGRES_DB=chai_test postgres:18
+  -e POSTGRES_PASSWORD=test -e POSTGRES_DB=chai_test postgres:19
 cd server
 pip install -e '.[dev]'
 TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/chai_test pytest
@@ -349,7 +349,7 @@ into a failure; CI always does.
 
 Every pull request and every push to `main` runs the test suites above in GitHub
 Actions (`.github/workflows/test.yml`): the CI-configuration and guardrail
-checks, the server suite against a PostgreSQL 18 service container, the dashboard
+checks, the server suite against a PostgreSQL 19 service container, the dashboard
 suites in Chromium (a subset also in Firefox and WebKit), the proxy against a
 real Caddy, the MCP service's tests and proxy route, and the whole Compose stack
 end to end. `make doctor` is not run against a live stack in CI; only its checker

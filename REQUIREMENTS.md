@@ -379,7 +379,12 @@ honest answer and is a gap worth closing; see R-19.
 - Source: #52; 45 CFR 164.308(a)(7); DECISIONS D-43.
 - Enforced by: `tests/test_verify_backup.py` (a real dump restored; the wrong
   passphrase, a truncated dump, a dump that lost its triggers and a missing file
-  each fail and leave no container; the prompt).
+  each fail and leave no container; the prompt; since D-113, a dump with GRANTs
+  to the serving role).
+- History: until D-113 (2026-12-28) a dump of any stack with the restricted
+  serving role (R-74), which is every production-shaped stack, failed to restore
+  into the throwaway, which had no such role, so `make verify-backup` could not
+  pass on a real backup. Its tests dumped a database without that role.
 
 ### R-42 Encryption at rest is a decision on the record, not a default
 
@@ -1695,3 +1700,30 @@ honest answer and is a gap worth closing; see R-19.
 - Enforced by: `server/tests/test_breakglass.py` (read, place and lift, each
   audited, and an ordinary owner leaves no emergency record) and
   `server/tests/test_holds.py` (a non-owner cannot lift one); claim C-79.
+
+### R-81 A PostgreSQL major upgrade keeps the data and can be undone
+
+- Status: Active
+- When the pinned PostgreSQL major is raised, `make upgrade-db` moves the Compose
+  stack's volume to it. It moves nothing on the volume until an encrypted dump of
+  the old cluster has restored into the new major with its tables, rows and
+  append-only triggers. Afterward every table has the rows it had, the triggers
+  fire, the restricted serving role (R-74) logs in with the password it had, and
+  remote connections need a scram-sha-256 password.
+- The old cluster stays on the volume, set aside, until `make upgrade-db-cleanup`
+  deletes it. `make upgrade-db-rollback` puts it back; writes made on the new major
+  since are not carried back, and the docs say so. Each step that changes the
+  volume asks for `YES`. Cleanup refuses while the pinned major has no live
+  cluster.
+- `make doctor` names a volume of another major and the command that fixes it.
+- Not covered: a managed database (the provider's own upgrade applies), and a
+  major the script holds no digest-pinned image for (refused, with the manual
+  path in the docs).
+- Source: the owner's decision of 2026-12-28 (#287), that real 18 deployments must
+  be kept; DECISIONS D-112.
+- Enforced by: `tests/test_upgrade_db_stack.py` (a real 18 volume with the real
+  migrations, the serving role and rows, through the real Makefile targets: rows,
+  triggers, login from the data network, a wrong password refused, the dump kept
+  encrypted and mode 600, rollback, cleanup and its refusals) and
+  `tests/test_upgrade_db.py` (the order of steps and every failure path, each
+  shown failing by a mutation); `tests/test_doctor.py`; claim C-145.

@@ -183,7 +183,13 @@ def check_restore_status_follows_the_whole_pipeline() -> None:
     workdir = Path(tempfile.mkdtemp(prefix="chai-restore-"))
     try:
         sink = workdir / "sink.sh"
-        sink.write_text("#!/bin/sh\ncat > /dev/null\n")
+        # It answers the restore-point mark as psql would (D-115): without a point,
+        # make restore rightly stops before re-applying purges.
+        sink.write_text(
+            "#!/bin/sh\ninput=$(cat)\n"
+            'case "$input" in *restore_point*)'
+            ' echo \'{"point": 1, "reaches": 0}\' ;; esac\n'
+        )
         sink.chmod(0o755)
         dump = workdir / "ok.sql.gz.gpg"
         env = {**os.environ, "BACKUP_PASSPHRASE": SECRET}
@@ -194,7 +200,16 @@ def check_restore_status_follows_the_whole_pipeline() -> None:
 
         def restore(passphrase: str) -> subprocess.CompletedProcess:
             return subprocess.run(
-                ["make", "restore", f"FILE={dump}", f"COMPOSE={sink}", "CONFIRM=YES"],
+                # BACKUP_DIR: the purge ledger a restore writes goes here, not into
+                # the repository's backups/.
+                [
+                    "make",
+                    "restore",
+                    f"FILE={dump}",
+                    f"COMPOSE={sink}",
+                    "CONFIRM=YES",
+                    f"BACKUP_DIR={workdir}",
+                ],
                 capture_output=True,
                 text=True,
                 cwd=ROOT,
@@ -287,13 +302,18 @@ def main() -> int:
         plain.returncode != 0 and "PLAINTEXT=1" in plain.stdout,
         f"exit {plain.returncode}: {plain.stdout[-200:]}",
     )
+    # COMPOSE=false and a throwaway BACKUP_DIR: the purge capture that runs first
+    # must not read a live stack on this machine or leave a ledger in backups/.
+    scratch = Path(tempfile.mkdtemp(prefix="chai-guard-"))
     needs = subprocess.run(
-        ["make", "restore", "FILE=backups/x.sql.gz.gpg", "CONFIRM=YES"],
+        ["make", "restore", "FILE=backups/x.sql.gz.gpg", "CONFIRM=YES",
+         "COMPOSE=false", f"BACKUP_DIR={scratch}"],
         capture_output=True,
         text=True,
         cwd=ROOT,
         env=clean,
-    )
+    )  # fmt: skip
+    shutil.rmtree(scratch, ignore_errors=True)
     check(
         "restoring an encrypted dump with no passphrase is refused",
         needs.returncode != 0 and "BACKUP_PASSPHRASE is needed" in needs.stderr,

@@ -104,8 +104,10 @@ INSERT INTO project_version (project_id, rev, doc, content_md5, incarnation, cha
 VALUES
   ('p1', 1, '{"secret":"entered by mistake"}', 'a',
    '11111111-1111-1111-1111-111111111111', 'w@h', now() - interval '3 days'),
+  -- The database's clock ran ahead of the API's: changed_at is after the purge's
+  -- purged_at (the API's clock), though the purge covered it.
   ('p1', 2, '{"secret":"entered by mistake"}', 'b',
-   '11111111-1111-1111-1111-111111111111', 'w@h', now() - interval '2 days'),
+   '11111111-1111-1111-1111-111111111111', 'w@h', now() + interval '1 hour'),
   ('p2', 1, '{"meta":{"solution":"Two"}}', 'c',
    '22222222-2222-2222-2222-222222222222', 'w@h', now() - interval '2 days'),
   ('gone', 1, '{"secret":"in a deleted project"}', 'd',
@@ -113,6 +115,9 @@ VALUES
 INSERT INTO project_log (project_id, at, by_id, entry) VALUES
   ('p1', now() - interval '2 days', 'w@h', '{"text":"Changed it to the mistake"}'),
   ('p1', now() - interval '2 days', 'w@h', '{"text":"and again"}'),
+  -- Written under a clock that was ahead and was later stepped back: its `at` is
+  -- after the purge, though the purge covered it (D-115).
+  ('p1', now() + interval '1 day', 'w@h', '{"text":"a mistake, clock ahead"}'),
   ('p2', now() - interval '2 days', 'w@h', '{"text":"untouched"}');
 """
 
@@ -184,6 +189,12 @@ def unit() -> None:
     check(
         "the event it reads is the one the server writes",
         f'VERSIONS_PURGED = "{pl.PURGE_EVENT}"' in source,
+    )
+    code, text = run(["true"], "mark")
+    check(
+        "mark fails when no point comes back, so make restore stops",
+        code == 1 and "no restore point" in text,
+        text,
     )
 
 
@@ -264,15 +275,45 @@ def integration() -> None:
             back == "2",
         )
 
-        # Work done after the restore is never part of the old purge.
+        code, text = run(prefix, "reapply", str(ledger_path))
+        check(
+            "re-apply refuses when no restore point was marked",
+            code == 1 and "restore point" in text,
+            text,
+        )
+        check(
+            "and changes nothing",
+            psql(
+                name,
+                "SELECT count(*) FROM project_version WHERE doc::text LIKE '%mistake%'",
+            )
+            == "2",
+        )
+        # A dump from before 016 brings no restore-point tables; mark makes them.
+        psql(name, "DROP TABLE restore_point_reach, restore_point")
+        code, text = run(prefix, "mark")
+        check("mark records a restore point", code == 0 and "point 1" in text, text)
+        check(
+            "with each project's reach",
+            psql(
+                name,
+                "SELECT max_rev FROM restore_point_reach WHERE project_id = 'p1'"
+                " AND incarnation IS NOT NULL",
+            )
+            == "2",
+        )
+
+        # Work done after the restore is never part of the old purge, even written
+        # under a clock stepped back to before the purge.
         psql(
             name,
             "INSERT INTO project_version"
             " (project_id, rev, doc, content_md5, incarnation)"
             " VALUES ('p1', 3, '{\"meta\":{\"solution\":\"new work\"}}', 'e',"
             " '11111111-1111-1111-1111-111111111111');"
-            " INSERT INTO project_log (project_id, by_id, entry)"
-            " VALUES ('p1', 'w@h', '{\"text\":\"new work after the restore\"}');",
+            " INSERT INTO project_log (project_id, at, by_id, entry)"
+            f" VALUES ('p1', timestamptz '{at}' - interval '1 hour', 'w@h',"
+            ' \'{"text":"new work after the restore"}\');',
         )
 
         reused = psql(
@@ -284,23 +325,23 @@ def integration() -> None:
             int(reused) <= int(p1["through_seq"]),
             f"{reused} vs {p1['through_seq']}",
         )
-        # Mutation: without the time guard, the re-apply redacts work it never saw.
-        unguarded = pl.reapply_sql(pl.merge(captured)).replace(
-            "AND x.at <= l.purged_at", ""
-        )
-        probe = psql(name, unguarded.replace("COMMIT;", "ROLLBACK;"))
+        # Mutation: without the restore point, the re-apply redacts work it never saw.
+        unbounded = pl.reapply_sql(pl.merge(captured))
+        guard = "AND x.seq <= rp.max_seq"
+        check("the log is bounded by the restore point", guard in unbounded)
+        probe = psql(name, unbounded.replace(guard, "").replace("COMMIT;", "ROLLBACK;"))
         lost = psql(
             name,
             "SELECT count(*) FROM project_log WHERE entry::text LIKE '%new work%'",
         )
         check(
-            "without the time guard it would destroy that new entry (mutation)",
-            json.loads(probe.splitlines()[-1])["entries"] == 3 and lost == "1",
+            "without the restore point it would destroy that new entry (mutation)",
+            json.loads(probe.splitlines()[-1])["entries"] == 4 and lost == "1",
             probe,
         )
 
         code, text = run(prefix, "reapply", str(ledger_path))
-        check("re-apply runs", code == 0, text)
+        check("re-apply runs", code == 0 and "restore point 1" in text, text)
         check(
             "the mistaken content is gone again",
             psql(
@@ -416,11 +457,16 @@ def wiring() -> None:
     ).stdout  # fmt: skip
     capture = plan.find("purge_ledger.py")
     restore = plan.find("gunzip -c")
+    mark = plan.find(" mark")
     reapply = plan.rfind("reapply")
     check(
-        "capture, then the restore, then reapply",
-        -1 < capture < restore < reapply,
-        f"{capture} {restore} {reapply}",
+        "capture, then the restore, then mark, then reapply",
+        -1 < capture < restore < mark < reapply,
+        f"{capture} {restore} {mark} {reapply}",
+    )
+    check(
+        "a failed mark stops it before the re-apply",
+        "mark || exit 1" in plan,
     )
     check(
         "and it warns, not stops, when the live database cannot be read",

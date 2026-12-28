@@ -145,7 +145,10 @@ backup-plaintext:  ## UNENCRYPTED pg_dump. Throwaway databases only.
 # A dump taken before a purge still holds what the purge destroyed, so a plain restore
 # undid it (#116). The live database's purges are captured to a ledger first and
 # re-applied after. If the live database cannot be read, it says so and goes on: the
-# ledger can be rebuilt from the security log (docs/privacy.md).
+# ledger can be rebuilt from the security log (docs/privacy.md). Right after the dump
+# is loaded, `mark` records a restore point, and a re-apply touches nothing written
+# after it (D-115). Without a point it would have nothing to bound it, so a failed mark
+# stops here, before the re-apply.
 PSQL_OWNER = $(COMPOSE) exec -T $(DB_SERVICE) psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
 restore:  ## Restore a dump: make restore FILE=backups/....sql.gz.gpg  (DESTRUCTIVE)
 	@test -n "$(FILE)" || { echo "usage: make restore FILE=backups/<file>.sql.gz.gpg"; exit 1; }
@@ -163,12 +166,14 @@ restore:  ## Restore a dump: make restore FILE=backups/....sql.gz.gpg  (DESTRUCT
 	         scripts/backup_crypto.sh decrypt "$(FILE)" ;; \
 	  *)     cat "$(FILE)" ;; \
 	esac | gunzip -c | $(PSQL_OWNER) || exit 1; \
+	python3 scripts/purge_ledger.py --psql "$(PSQL_OWNER)" mark || exit 1; \
 	if [ -n "$$ledger" ]; then python3 scripts/purge_ledger.py --psql "$(PSQL_OWNER)" reapply "$$ledger"; fi
 	@echo "A restore can bring back records disposed of since the dump. What is due now:"
 	@python3 scripts/dispose.py --psql "$(PSQL_OWNER)" || echo "Could not report it (a dump from before 008_retention.sql?). Run make dispose once the migrations have run." >&2
 
 # Re-apply purges from ledger files: one `make restore` wrote, or one rebuilt from the
 # security log with `python3 scripts/purge_ledger.py from-log LOG --out LEDGER` (#116).
+# It is bounded by the restore point the last `make restore` marked (D-115).
 reapply-purges:  ## Re-apply purges after a restore: make reapply-purges LEDGER=backups/purge-ledger-....json
 	@test -n "$(LEDGER)" || { echo "usage: make reapply-purges LEDGER=<ledger.json>"; exit 1; }
 	@python3 scripts/purge_ledger.py --psql "$(PSQL_OWNER)" reapply $(LEDGER)

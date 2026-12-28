@@ -8,10 +8,12 @@ outside the dump and re-applies it:
 
     purge_ledger.py capture --out LEDGER         # the purges in the live database
     purge_ledger.py from-log LOG... --out LEDGER # the purges in the security log
+    purge_ledger.py mark                         # record where a restore left things
     purge_ledger.py reapply LEDGER...            # re-apply them to the database
 
-`make restore` runs `capture` before it overwrites the database and `reapply` after, so
-an ordinary restore keeps every purge the live database had. When the live database is
+`make restore` runs `capture` before it overwrites the database, then loads the dump,
+then `mark`, then `reapply`, so an ordinary restore keeps every purge the live database
+had. When the live database is
 gone, the security log still has each purge (`versions.purged`, with `incarnation`,
 `purged_at`, `through_rev` and `through_seq`), and `from-log` rebuilds the ledger from
 it.
@@ -21,6 +23,14 @@ revision and audit entry the purge reached. Re-applying is the same change the p
 made (the database's own triggers allow exactly that and nothing else), with the
 original time and person, and it writes a system entry in each project's audit log
 saying it was re-applied. Running it twice changes nothing the second time.
+
+`mark` records a restore point (016_restore_point.sql): the highest revision of each
+incarnation and the highest audit-log seq of each project, as the dump left them.
+Re-applying touches only rows at or below both the purge's reach and the latest restore
+point (D-115). A row written after the restore is above the point, whatever its
+timestamp, even when the restored sequence hands it a number the purge covered. No clock
+is compared with another: matching on time failed whenever a clock stepped. A row
+written in the seconds between loading the dump and `mark` counts as restored.
 
 It runs on the host's Python, so it keeps to what 3.10 has.
 """
@@ -40,6 +50,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from preflight import ENV_FILE, read_env
+
+ROOT = Path(__file__).resolve().parent.parent
+# The tables `mark` writes. It runs the migration itself, because a dump from before it
+# brings no such tables, so the definition has one home.
+RESTORE_POINT_MIGRATION = ROOT / "server" / "migrations" / "016_restore_point.sql"
 
 LEDGER_VERSION = 1
 FIELDS = (
@@ -75,12 +90,59 @@ SELECT json_build_object(
  ORDER BY 1;
 """
 
+# One transaction. Locked, so two marks cannot take the same point. A project or
+# incarnation with no rows gets no reach, so nothing of it is ever re-purged: whatever
+# it holds later was written after the restore.
+MARK_SQL = """
+BEGIN;
+{migration}
+LOCK TABLE restore_point IN EXCLUSIVE MODE;
+WITH p AS (
+    INSERT INTO restore_point (point)
+    SELECT coalesce(max(point), 0) + 1 FROM restore_point
+ RETURNING point
+), versions AS (
+    INSERT INTO restore_point_reach (point, project_id, incarnation, max_rev)
+    SELECT p.point, v.project_id, v.incarnation, max(v.rev)
+      FROM project_version v CROSS JOIN p
+     GROUP BY p.point, v.project_id, v.incarnation
+ RETURNING 1
+), entries AS (
+    INSERT INTO restore_point_reach (point, project_id, max_seq)
+    SELECT p.point, x.project_id, max(x.seq)
+      FROM project_log x CROSS JOIN p
+     GROUP BY p.point, x.project_id
+ RETURNING 1
+)
+SELECT json_build_object(
+         'point', (SELECT point FROM p),
+         'reaches', (SELECT count(*) FROM versions)
+                    + (SELECT count(*) FROM entries))::text;
+COMMIT;
+"""
+
 # Applied in one transaction. Each revision and entry is purged by the EARLIEST ledger
-# entry that reaches it, so the time and person recorded are the original ones. A row
-# written after a purge was never part of it, whatever its number: a restored sequence
-# can hand out a number the purge once covered.
+# entry that reaches it, so the time and person recorded are the original ones. Only
+# rows at or below the latest restore point are touched (D-115): a row written after
+# the restore was never part of a purge, whatever its number or timestamp, and a
+# restored sequence can hand out a number the purge once covered.
 REAPPLY_SQL = """
 BEGIN;
+DO $reapply$
+BEGIN
+    IF to_regclass('restore_point') IS NULL THEN
+        RAISE EXCEPTION 'no restore point: run purge_ledger.py mark right after the '
+            'dump is loaded (make restore does), then re-apply';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM restore_point) THEN
+        RAISE EXCEPTION 'no restore point: run purge_ledger.py mark right after the '
+            'dump is loaded (make restore does), then re-apply';
+    END IF;
+END
+$reapply$;
+CREATE TEMP TABLE rp ON COMMIT DROP AS
+SELECT r.* FROM restore_point_reach r
+ WHERE r.point = (SELECT max(point) FROM restore_point);
 CREATE TEMP TABLE ledger ON COMMIT DROP AS
 SELECT * FROM jsonb_to_recordset({literal}::jsonb)
     AS l(project text, incarnation uuid, purged_at timestamptz, purged_by text,
@@ -92,7 +154,9 @@ WITH pick AS (
            l.purged_by
       FROM project_version v
       JOIN ledger l ON l.project = v.project_id AND l.incarnation = v.incarnation
-                   AND v.rev <= l.through_rev AND v.changed_at <= l.purged_at
+                   AND v.rev <= l.through_rev
+      JOIN rp ON rp.project_id = v.project_id AND rp.incarnation = v.incarnation
+             AND v.rev <= rp.max_rev
      WHERE v.purged_at IS NULL
      ORDER BY v.project_id, v.rev, l.purged_at
 ), changed AS (
@@ -108,7 +172,8 @@ WITH pick AS (
     SELECT DISTINCT ON (x.seq) x.seq, l.purged_at, l.purged_by
       FROM project_log x
       JOIN ledger l ON l.project = x.project_id AND x.seq <= l.through_seq
-                   AND x.at <= l.purged_at
+      JOIN rp ON rp.project_id = x.project_id AND rp.max_seq IS NOT NULL
+             AND x.seq <= rp.max_seq
      WHERE x.purged_at IS NULL AND NOT x.is_system
      ORDER BY x.seq, l.purged_at
 ), changed AS (
@@ -143,7 +208,11 @@ SELECT d.project, now(), NULL,
 SELECT json_build_object(
          'revisions', coalesce(sum(revisions), 0),
          'entries', coalesce(sum(entries), 0),
-         'projects', count(DISTINCT project))::text
+         'projects', count(DISTINCT project),
+         'point', (SELECT max(point) FROM restore_point),
+         'marked_at', (SELECT to_char(marked_at AT TIME ZONE 'UTC',
+                                      'YYYY-MM-DD HH24:MI:SS "UTC"')
+                         FROM restore_point ORDER BY point DESC LIMIT 1))::text
   FROM done;
 COMMIT;
 """
@@ -240,6 +309,12 @@ def reapply_sql(ledger: list[dict[str, Any]]) -> str:
     return REAPPLY_SQL.format(literal=dollar_literal(json.dumps(ledger)))
 
 
+def mark_sql() -> str:
+    return MARK_SQL.format(
+        migration=RESTORE_POINT_MIGRATION.read_text(encoding="utf-8")
+    )
+
+
 def write_ledger(path: Path, ledger: list[dict[str, Any]], source: str) -> None:
     """Mode 600: it names who purged what, so it is staff personal data."""
     data = json.dumps(
@@ -281,6 +356,19 @@ def cmd_from_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mark(args: argparse.Namespace) -> int:
+    out = run_psql(args.psql, mark_sql()).strip().splitlines()
+    result = json.loads(out[-1]) if out else {}
+    if not isinstance(result, dict) or not isinstance(result.get("point"), int):
+        # A re-apply would be bounded by an older point, or by none.
+        raise RuntimeError("no restore point was recorded; do not re-apply")
+    print(
+        f"purge-ledger: marked restore point {result.get('point')}: a re-apply "
+        "touches nothing written after this."
+    )
+    return 0
+
+
 def cmd_reapply(args: argparse.Namespace) -> int:
     ledger = merge(*(read_ledger(path) for path in args.ledgers))
     if not ledger:
@@ -292,7 +380,9 @@ def cmd_reapply(args: argparse.Namespace) -> int:
         f"purge-ledger: re-applied {len(ledger)} purge(s): "
         f"{result.get('revisions', 0)} revision(s) and {result.get('entries', 0)} "
         f"audit entr(ies) destroyed again in {result.get('projects', 0)} project(s). "
-        "Anything already purged was left alone."
+        "Anything already purged was left alone. Bounded by restore point "
+        f"{result.get('point')}, marked {result.get('marked_at')}: nothing written "
+        "after it was touched."
     )
     return 0
 
@@ -313,6 +403,10 @@ def parser() -> argparse.ArgumentParser:
     log.add_argument("logs", type=Path, nargs="+")
     log.add_argument("--out", type=Path, required=True)
     log.set_defaults(func=cmd_from_log)
+    mark = sub.add_parser(
+        "mark", help="record a restore point, right after a dump is loaded"
+    )
+    mark.set_defaults(func=cmd_mark)
     reapply = sub.add_parser("reapply", help="re-apply the purges in ledger files")
     reapply.add_argument("ledgers", type=Path, nargs="+")
     reapply.set_defaults(func=cmd_reapply)

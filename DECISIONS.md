@@ -972,7 +972,9 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 
 ### D-55 The purge ledger lives outside the dump: the live database, then the log
 
-- Status: Accepted
+- Status: Accepted. **Superseded by D-115** for matching on time (a re-apply is
+  bounded by a restore point instead); the ledger, its sources and the re-apply
+  transition stand.
 - A purge is recorded in the rows it changes, which is exactly what an older dump
   overwrites. So the ledger has to come from somewhere the dump does not: the live
   database just before the restore (the ordinary case), or the security log, which
@@ -4387,3 +4389,55 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
   not hide the newest entries; paging across the step reaches every entry once,
   in order; a cursor in D-36's form still pages; the index exists), each shown
   failing before the fix.
+
+### D-115 A re-applied purge is bounded by a restore point, not by the clock
+
+- Status: Accepted (the owner, 2026-12-28, choosing "restore point"). Supersedes
+  D-55's "and on time"; the rest of D-55 stands.
+- **The bug.** A re-apply touched a revision only if `changed_at <= purged_at`
+  and an audit entry only if `at <= purged_at`, to keep away from rows written
+  after the restore that reuse a number the purge covered. That compares clocks,
+  and fails both ways when one steps (NTP, a VM resume, WSL; D-114's cause):
+    - a row the purge covered, written under a clock that was ahead, carries a
+      later timestamp than `purged_at`, so the re-apply skipped it and the
+      restore brought the erased content back (R-53);
+    - a row written after the restore under a clock stepped back carries an
+      earlier timestamp, so the re-apply destroyed new work it never covered.
+  Revisions also compared two different clocks: `changed_at` is the database's
+  `now()`, `purged_at` the API's.
+- **The fix.** Right after `make restore` loads the dump, `purge_ledger.py mark`
+  records a restore point (migration `016_restore_point.sql`, tables
+  `restore_point` and `restore_point_reach`): the highest revision of each
+  incarnation and the highest audit-log `seq` of each project, as the dump left
+  them. A re-apply touches only rows at or below both the purge's reach (the
+  ledger's `through_rev`/`through_seq`) and the latest restore point. No
+  timestamp is compared. A row written after the restore is above the point
+  whatever its timestamp, because a restored sequence and revision counter
+  continue from the dump's values. `mark` runs the migration file itself (a dump
+  from before 016 brings no such tables); re-apply refuses when there is no
+  point; a failed `mark` stops `make restore` before the re-apply. The tables
+  are owner only (`NO_ACCESS` in `server/app/roles.py`).
+- **The limit, stated.** A row the API writes in the seconds between loading
+  the dump and `mark` counts as restored, so a purge whose reach covers its
+  number would redact it. `make restore` does not stop the API, as before.
+- **Rejected.**
+    - *Keep the time guard with a margin:* any margin is a guess about how far a
+      clock can step, and it widens the window in which new work is destroyed.
+    - *Take `at` and `purged_at` from one clock:* the database's clock steps too
+      (D-114's reasoning), and old rows keep the timestamps they were written
+      with.
+    - *Stop the API during a restore:* closes the window above but changes what
+      `make restore` does to a running service; a separate decision.
+    - *Record the point at backup time, in the dump:* the restored sequence
+      state is already in the dump; what is missing is which restore the
+      database is in, which only the restore knows.
+- Source: the owner's choice of 2026-12-28; reported under D-114 ("Related, not
+  changed"); D-55; R-53; #116.
+- Enforced by: `tests/test_purge_ledger.py` (a purged revision and entry with
+  timestamps after `purged_at` are purged again; a post-restore entry that
+  reuses a covered `seq` under a clock stepped back is untouched; re-apply
+  refuses without a point and changes nothing; `mark` recreates its tables;
+  a mutation removing the restore-point bound destroys the new entry; the
+  Makefile runs mark between the load and the re-apply and stops if it fails),
+  each regression shown failing before the fix; `server/tests/test_roles.py`
+  (both tables are decided, and the API has no access).

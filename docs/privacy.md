@@ -247,6 +247,13 @@ which project, when, and how far; no content), and after the restore it applies
 them again, with their original time and person. Each project's audit log gets a
 system entry saying so. Run twice, it changes nothing the second time.
 
+Right after loading the dump, `make restore` records a restore point: how far
+each project's history and audit log reached in the dump. Re-applying touches
+nothing past it, so work written after the restore is never redacted, even when
+it reuses a number the purge covered. No clock is consulted, so a server clock
+that was stepped does not change what is purged. A change saved in the few
+seconds between loading the dump and recording the point counts as restored.
+
 If the live database cannot be read (it is the thing you are recovering from),
 `make restore` says that purges will **not** be re-applied, and carries on. The
 security log still has every purge (`versions.purged` carries what a re-apply
@@ -256,6 +263,9 @@ needs), so rebuild the ledger from it and apply that:
 python3 scripts/purge_ledger.py from-log security.jsonl --out ledger.json
 make reapply-purges LEDGER=ledger.json
 ```
+
+That uses the restore point the last `make restore` recorded, so run it after
+that restore, not after another way of loading a dump.
 
 Purge events written before this existed lack those fields; the script counts
 them and they have to be re-applied by hand. And old backups still hold erased

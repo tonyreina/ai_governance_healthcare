@@ -80,8 +80,10 @@ GRANTS: Mapping[str, tuple[str, ...]] = {
     "agent_vocabulary": ("SELECT",),
 }
 
-# Tables the API must never touch at all: the owner's migration bookkeeping.
-NO_ACCESS = ("schema_migrations",)
+# Tables the API must never touch at all: the owner's migration bookkeeping, and the
+# restore point that bounds a re-applied purge (016, D-115), which only an operator's
+# `make restore` writes.
+NO_ACCESS = ("schema_migrations", "restore_point", "restore_point_reach")
 
 # project_log.seq is a bigserial; inserting needs the sequence.
 SEQUENCE_GRANTS: Mapping[str, tuple[str, ...]] = {

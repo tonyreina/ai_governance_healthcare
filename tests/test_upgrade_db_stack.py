@@ -63,8 +63,21 @@ ENV = {
     "POSTGRES_PASSWORD": OWNER_PASSWORD,
     "APP_POSTGRES_PASSWORD": APP_PASSWORD,
     "BACKUP_PASSPHRASE": PASSPHRASE,
+    # compose.yaml requires it for the proxy, though only db runs here.
+    "IDENTITY_ID_SOURCE": "{http.request.header.X-Test-User}",
 }
 ENV.pop("CONFIRM", None)
+# The test's own calls into upgrade_db (Stack.load) run compose in this process, so
+# the process needs the same variables. CI has no .env; without these, compose
+# refuses to interpolate POSTGRES_PASSWORD.
+COMPOSE_VARIABLES = (
+    "POSTGRES_USER",
+    "POSTGRES_DB",
+    "POSTGRES_PASSWORD",
+    "APP_POSTGRES_PASSWORD",
+    "IDENTITY_ID_SOURCE",
+)
+os.environ.update({k: ENV[k] for k in COMPOSE_VARIABLES})
 
 
 def sh(args: list[str], stdin: str | None = None, env: dict | None = None):
@@ -175,7 +188,19 @@ def main() -> int:
     backups = work / "backups"
     override = work / "previous.yaml"
     override.write_text(yaml.safe_dump({"services": {"db": {"image": OLD_IMAGE}}}))
-    pinned = ["docker", "compose", "-p", PROJECT, "-f", str(ROOT / "compose.yaml")]
+    # An empty env file, so a developer's .env cannot supply what CI's run lacks.
+    empty = work / "empty.env"
+    empty.write_text("")
+    pinned = [
+        "docker",
+        "compose",
+        "-p",
+        PROJECT,
+        "--env-file",
+        str(empty),
+        "-f",
+        str(ROOT / "compose.yaml"),
+    ]
     previous = [*pinned, "-f", str(override)]
     new = up.major_of(up.Stack.load(pinned).image)
     print(f"upgrade-db: PostgreSQL {OLD} to {new}, in project {PROJECT}")

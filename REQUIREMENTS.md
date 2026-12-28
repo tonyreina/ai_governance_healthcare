@@ -214,8 +214,9 @@ honest answer and is a gap worth closing; see R-19.
   reach it, and `server/README.md` shows how.
 - Source: #40; DECISIONS D-36.
 - Enforced by: `server/tests/test_log_paging.py` (a real PostgreSQL: every entry
-  exactly once, in order) and `tests/test_log_window.py` (the disclosure in each
-  export, the deeper page, the cap, `LocalStore`).
+  exactly once, in order; since D-114, also across a clock that stepped back)
+  and `tests/test_log_window.py` (the disclosure in each export, the deeper
+  page, the cap, `LocalStore`).
 
 ### R-35 The API serves as a role that cannot undo the append-only triggers
 

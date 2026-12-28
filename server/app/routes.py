@@ -24,7 +24,7 @@ import json as _json
 import logging
 import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -1278,32 +1278,35 @@ async def set_hold(
 LOG_MAX_PAGE = 500
 
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# The largest value a bigint seq (and a cursor) can hold, plus one.
+_INT64 = 2**63
 
 
-def _log_cursor(at: datetime, seq: int) -> str:
-    """``<microseconds since epoch>.<seq>``: opaque, exact, and safe in a URL.
+def _log_cursor(seq: int) -> str:
+    """The ``seq`` of the last entry on the page: opaque to a client, exact, and safe
+    in a URL. The log is ordered by ``seq``, the order of appending (D-114)."""
+    return str(seq)
 
-    An ISO timestamp as a cursor carries ``+`` and ``:``, and a query string turns
-    ``+`` into a space, so a client that forgot to encode it broke silently.
+
+def _parse_log_cursor(raw: str | None) -> int | None:
+    """An ``X-Log-Next`` cursor's ``seq``, or None for the first page.
+
+    Before D-114 a cursor was ``<microseconds>.<seq>``; one a client still holds
+    means "older than that entry", so its ``seq`` is what is used.
     """
-    return f"{(at - _EPOCH) // timedelta(microseconds=1)}.{seq}"
-
-
-def _parse_log_cursor(raw: str | None) -> tuple[datetime | None, int | None]:
-    """An ``X-Log-Next`` cursor, or (None, None) for the first page."""
     if raw is None:
-        return None, None
-    try:
-        micros, dot, seq = raw.partition(".")
-        if not dot:
-            raise ValueError("no separator")
-        return _EPOCH + timedelta(microseconds=int(micros)), int(seq)
-    except (ValueError, OverflowError) as exc:
+        return None
+    legacy, dot, seq = raw.rpartition(".")  # no dot: ("", "", raw)
+    if (
+        (dot and not (legacy.isdigit() and int(legacy) < _INT64))
+        or not seq.isdigit()
+        or not 0 < int(seq) < _INT64
+    ):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "before must be an X-Log-Next cursor from a previous page.",
-        ) from exc
+        )
+    return int(seq)
 
 
 @router.get(
@@ -1342,9 +1345,12 @@ async def read_log(
     * ``X-Log-Total`` is the number of entries the project has, so a caller can
       say "showing 60 of 412" instead of passing a window off as the history;
     * ``X-Log-Next`` is a cursor, present only when there is more. Pass it as
-      ``?before=`` for the next page. It is ``(at, seq)``, which the existing
-      index ``(project_id, at DESC, seq DESC)`` serves exactly, and ``seq`` breaks
-      ties so two entries in the same microsecond neither repeat nor vanish.
+      ``?before=`` for the next page.
+
+    The order is ``seq``, the order entries were appended, served by the index
+    ``(project_id, seq DESC)``. It is not ``at``: that is the server clock's reading,
+    and a clock that steps backward would sort a newer entry below older ones and
+    hide it from the newest page (D-114).
 
     A missing project returns an empty list rather than 404. The app subscribes
     to a log and deletes a project from two different code paths, and a 404
@@ -1352,7 +1358,7 @@ async def read_log(
     did on purpose.
     """
     page = min(limit or settings.log_page_size, LOG_MAX_PAGE)
-    cursor_at, cursor_seq = _parse_log_cursor(before)
+    cursor = _parse_log_cursor(before)
     async with db.acquire() as conn, conn.transaction():
         # The log is the project's history; seeing it is seeing the project.
         # A missing project still returns an empty list rather than 404 -- see
@@ -1382,15 +1388,14 @@ async def read_log(
             )
         rows = await conn.fetch(
             """
-            SELECT seq, at, entry, purged_at FROM project_log
+            SELECT seq, entry, purged_at FROM project_log
              WHERE project_id = $1
-               AND ($2::timestamptz IS NULL OR (at, seq) < ($2, $3))
-             ORDER BY at DESC, seq DESC
-             LIMIT $4
+               AND ($2::bigint IS NULL OR seq < $2)
+             ORDER BY seq DESC
+             LIMIT $3
             """,
             project_id,
-            cursor_at,
-            cursor_seq,
+            cursor,
             page + 1,  # one extra, to know whether there is another page
         )
         total = await conn.fetchval(
@@ -1400,7 +1405,7 @@ async def read_log(
     if len(rows) > page:
         rows = rows[:page]
         last = rows[-1]
-        response.headers["X-Log-Next"] = _log_cursor(last["at"], last["seq"])
+        response.headers["X-Log-Next"] = _log_cursor(last["seq"])
     # `purged` comes from a column the client cannot set, never from the entry.
     return [
         LogEntryOut(

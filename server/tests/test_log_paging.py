@@ -51,6 +51,88 @@ def texts(response) -> list[str]:
     return [e["text"] for e in response.json()]
 
 
+STEPPED = 65
+STEP_AT = 60
+
+
+@pytest.fixture
+async def stepped_history(client: AsyncClient) -> str:
+    """Entries appended 0 to 64 in that order, while the server's clock stepped back
+    an hour before entry 60, as NTP, a VM resume or WSL can make it do. The order of
+    appending is the log's order; ``at`` is only what the clock said (D-114)."""
+    assert (
+        await client.post("/api/projects/stepped", json={"meta": {"solution": "S"}})
+    ).status_code == 201
+    async with client.app.state.db.acquire() as conn:
+        for i in range(STEPPED):
+            await conn.execute(
+                "INSERT INTO project_log (project_id, at, by_id, entry) "
+                "VALUES ($1, now() + make_interval(secs => $2), $3, $4)",
+                "stepped",
+                float(i) - (3600.0 if i >= STEP_AT else 0.0),
+                TEST_EMAIL,
+                {"at": "x", "by": TEST_EMAIL, "text": f"entry {i:03d}"},
+            )
+    return "stepped"
+
+
+async def test_a_clock_that_steps_back_does_not_hide_the_newest_entries(
+    client: AsyncClient, stepped_history: str
+) -> None:
+    """The newest page is the last 60 appended, whatever the clock said. Ordered by
+    ``at``, entries 60 to 64 sorted below everything and fell out of the window."""
+    response = await client.get(f"/api/projects/{stepped_history}/log")
+    assert texts(response) == [f"entry {i:03d}" for i in range(64, 4, -1)]
+
+
+async def test_paging_across_a_clock_step_reaches_every_entry_once_in_order(
+    client: AsyncClient, stepped_history: str
+) -> None:
+    seen: list[str] = []
+    url = f"/api/projects/{stepped_history}/log?limit=20"
+    while url:
+        response = await client.get(url)
+        assert response.status_code == 200
+        seen += texts(response)
+        cursor = response.headers.get("X-Log-Next")
+        url = (
+            f"/api/projects/{stepped_history}/log?limit=20&before={cursor}"
+            if cursor
+            else None
+        )
+        assert len(seen) <= STEPPED, "the cursor never ends"
+    assert seen == [f"entry {i:03d}" for i in range(STEPPED - 1, -1, -1)]
+
+
+async def test_a_cursor_in_the_old_format_still_pages(
+    client: AsyncClient, stepped_history: str
+) -> None:
+    """Before D-114 a cursor was ``<microseconds>.<seq>``. One a client still holds
+    means "older than that entry", so its seq is what counts."""
+    async with client.app.state.db.acquire() as conn:
+        seq = await conn.fetchval(
+            "SELECT seq FROM project_log WHERE entry->>'text' = 'entry 030'"
+        )
+    old = f"1767225600000000.{seq}"
+    response = await client.get(
+        f"/api/projects/{stepped_history}/log?limit=3&before={old}"
+    )
+    assert response.status_code == 200
+    assert texts(response) == ["entry 029", "entry 028", "entry 027"]
+
+
+async def test_the_log_is_read_through_an_index_on_project_and_seq(
+    client: AsyncClient,
+) -> None:
+    async with client.app.state.db.acquire() as conn:
+        definition = await conn.fetchval(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'project_log'"
+            " AND indexname = 'project_log_project_seq_idx'"
+        )
+    assert definition is not None, "no index serves WHERE project_id ORDER BY seq"
+    assert "(project_id, seq DESC)" in definition, definition
+
+
 async def test_the_default_page_is_the_newest_60_and_says_how_many_there_are(
     client: AsyncClient, long_history: str
 ) -> None:
@@ -111,9 +193,12 @@ async def test_limit_is_respected_and_capped(
 async def test_a_malformed_cursor_is_refused(
     client: AsyncClient, long_history: str
 ) -> None:
+    # "12345" was refused before D-114. It is now the cursor's own form (a seq),
+    # so it is accepted and is tested above; "0" and "-1" name no entry.
     for bad in (
         "nonsense",
-        "12345",
+        "0",
+        "-1",
         "x.y",
         "123.abc",
         ".5",

@@ -549,7 +549,8 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 
 ### D-36 Paging by header cursor, over the existing index, with a fixed cap
 
-- Status: Accepted
+- Status: Accepted. **Superseded by D-114** for the order and the cursor (`seq`,
+  not `(at, seq)`); the headers, the bare array and the cap stand.
 - The response stays a bare JSON array, so the browser's `ApiStore` and any
   existing caller keep working. The total and the next cursor travel in headers
   (`X-Log-Total`, `X-Log-Next`).
@@ -4344,3 +4345,45 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 - Enforced by: `tests/test_verify_backup.py` ("a dump with GRANTs to the serving
   role verifies", shown failing with `role "chai_app" does not exist` before the
   fix; "the roles a dump names are found, quoted names included").
+
+### D-114 The audit log is ordered by the order of appending, not by the clock
+
+- Status: Accepted (the owner, 2026-12-28, choosing "order by seq"). Supersedes
+  D-36's order and cursor; its headers, bare array and 500 cap stand.
+- **The bug.** `GET /api/projects/{id}/log` ordered by `at DESC, seq DESC`, and
+  `at` is the API server's wall-clock reading. A clock that steps backward (NTP,
+  a VM resume, WSL) gave a newer entry an earlier `at`, so it sorted below older
+  ones and could drop out of the newest page, which the dashboard and every export
+  show. Paging still reached every entry once (R-34), in the wrong order. It
+  showed as `test_log_is_capped_at_sixty` failing now and then on WSL, and
+  `test_log_paging.py`'s fixture had already been changed to write increasing
+  timestamps by hand to stop it.
+- **The fix.** Order and page by `seq` alone: a bigserial, the order of
+  appending, which never goes backward. Migration `015_log_seq_order.sql` adds
+  `project_log_project_seq_idx (project_id, seq DESC)`. The cursor is the last
+  entry's `seq`. A cursor in D-36's form, `<microseconds>.<seq>`, is still
+  accepted and means "older than that `seq`", so a client holding one keeps
+  paging. `at` is unchanged: it is still what the clock said when the entry was
+  written, so after a step the timestamps shown can run backward while the order
+  is right. That is the honest record of what happened.
+- **Rejected.**
+    - *Never let `at` go backward* (stamp at least the previous entry's `at`):
+      keeps D-36, but a recorded time could be later than the entry really was,
+      which an audit log must not do.
+    - *Fix only the flaky test:* the dashboard and exports could still hide the
+      newest entries after a clock step.
+    - *Take `at` from the database's `now()`:* the database's clock can step too.
+    - *Drop `project_log_project_at_idx`:* not needed for this, and dropping it
+      is a separate decision.
+- **Related, not changed:** `scripts/purge_ledger.py` re-applies a purge to log
+  entries with `seq <= through_seq AND at <= purged_at`. The time condition is
+  deliberate (a restored sequence can reuse a number), but it shares the clock's
+  weakness: entries written before a purge, under a clock later stepped back, can
+  carry an `at` after `purged_at` and be skipped on re-apply. Reported, not fixed
+  here.
+- Source: the owner's choice of 2026-12-28; the flaky
+  `server/tests/test_api.py::test_log_is_capped_at_sixty`; D-36; R-34.
+- Enforced by: `server/tests/test_log_paging.py` (a clock that steps back does
+  not hide the newest entries; paging across the step reaches every entry once,
+  in order; a cursor in D-36's form still pages; the index exists), each shown
+  failing before the fix.

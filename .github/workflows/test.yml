@@ -234,7 +234,7 @@ jobs:
   # only in its own leg; test_workflows.py checks that every leg runs its suite, so a
   # leg that runs nothing cannot pass for one that ran.
   server:
-    name: server (${{ matrix.suite }}, PostgreSQL 18)
+    name: server (${{ matrix.suite }}, PostgreSQL 19)
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest

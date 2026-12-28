@@ -227,6 +227,22 @@ def postgres_drift(workflow: dict, compose: dict) -> list[str]:
     return [f"CI tests against {ci!r} but compose.yaml pins {pinned!r}"]
 
 
+def postgres_label_drift(workflow: dict) -> list[str]:
+    """The server job's name says which PostgreSQL it runs. It is text a person
+    reads on the checks page, so it must name the major of the service image: after
+    #288 it still said 18 while the job ran 19, and nothing noticed."""
+    job = jobs(workflow).get(SERVER_JOB, {})
+    image = job.get("services", {}).get(POSTGRES_SERVICE, {}).get("image") or ""
+    running = re.match(r"postgres:(\d+)", image)
+    named = re.findall(r"PostgreSQL (\d+)", job.get("name") or "")
+    if running and named == [running.group(1)]:
+        return []
+    return [
+        f"the {SERVER_JOB} job is named {job.get('name')!r} but runs {image!r}: its "
+        'name must say "PostgreSQL <major>" once, the image\'s major'
+    ]
+
+
 SKIP_CONDITION = "needs.changes.outputs.docs_only != 'true'"
 CHANGES_JOB = "changes"
 DOCS_JOB = "docs"
@@ -643,6 +659,7 @@ def every_rule(
         *swallowed_failures(workflow),
         *missing_timeouts(workflow),
         *postgres_drift(workflow, compose),
+        *postgres_label_drift(workflow),
         *aggregate_problems(workflow),
         *docs_lane_problems(workflow),
         *engine_problems(workflow),
@@ -771,6 +788,18 @@ def main() -> int:
         "Postgres drifting from compose.yaml is noticed",
         bool(postgres_drift(broken, compose)),
     )
+
+    for label, name in (
+        ("names an older major", "server (${{ matrix.suite }}, PostgreSQL 18)"),
+        ("names no major", "server (${{ matrix.suite }})"),
+        ("names two", "server (${{ matrix.suite }}, PostgreSQL 19, PostgreSQL 18)"),
+    ):
+        broken = copy.deepcopy(workflow)
+        jobs(broken)[SERVER_JOB]["name"] = name
+        check(
+            f"a server job name that {label} is noticed",
+            bool(postgres_label_drift(broken)),
+        )
 
     broken = copy.deepcopy(workflow)
     for step in jobs(broken)[SERVER_JOB]["steps"]:

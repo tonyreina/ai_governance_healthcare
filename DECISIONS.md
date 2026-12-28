@@ -4312,9 +4312,10 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 - Source: the owner's decision of 2026-12-28 (#287); Dependabot's #278; D-14,
   D-18, D-43, D-76, D-94; provider pages for RDS, Cloud SQL and Azure as of
   2026-12-28.
-- Enforced by: `tests/test_workflows.py` (CI's Postgres matches the compose pin),
-  `tests/test_compose_isolation.py` (layout), `tests/test_verify_backup.py` (the
-  throwaway is compose.yaml's image), `tests/test_upgrade_db_stack.py` and
+- Enforced by: `tests/test_workflows.py` (CI's Postgres matches the compose pin,
+  and the server job's name says the major it runs, which it did not after
+  #288), `tests/test_compose_isolation.py` (layout), `tests/test_verify_backup.py`
+  (the throwaway is compose.yaml's image), `tests/test_upgrade_db_stack.py` and
   `tests/test_upgrade_db.py` (R-81), `tests/test_doctor.py`. Nothing checks
   `docs/deploy.md`'s statement about the providers: it is dated, and is a gap.
 

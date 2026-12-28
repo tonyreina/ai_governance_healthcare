@@ -14,7 +14,7 @@
 # Nothing in this image refers to its directory by name, so the build context
 # can be ./server or ./api without edits.
 
-FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS build
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS build
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
@@ -35,7 +35,7 @@ RUN python -m venv /opt/venv \
 # scanners (rightly) flag, in a place the application can never use them (#37).
 
 
-FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS runtime
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS runtime
 
 # PYTHONUNBUFFERED: without it, logs sit in a pipe buffer and a container that
 # dies takes its last words with it.

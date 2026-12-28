@@ -3441,7 +3441,8 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 
 ### D-93 Both images run Python 3.14 and drop the base image's pip
 
-- Status: Accepted (the owner, 2026-10-12)
+- Status: Accepted (the owner, 2026-10-12); its Python version is superseded by
+  D-111 (the pip removal stands)
 - **Decided.** The API image (`server/Dockerfile`) and the MCP image
   (`mcp/Dockerfile`) move from `python:3.12-slim` to `python:3.14-slim`, pinned
   by digest, in one change that supersedes Dependabot's #210 and #208. Everything
@@ -4224,3 +4225,31 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 - Enforced by: `tests/test_proxy_image.py` (`pixi run test-proxy-image`) for
   the module versions in the built binary; the image scan for the Alpine
   packages; `tests/test_proxy_identity.py` and its mutation suite for the cap.
+
+### D-111 Everything moves to Python 3.15 together
+
+- Status: Accepted (the owner, 2026-12-27, choosing "upgrade to 3.15 fully"
+  for Dependabot's #282). Supersedes D-93's Python version; its pip removal
+  stands.
+- D-93 rejected 3.15 while only release candidates existed and said to "move
+  to 3.15 when 3.15.0 ships, by taking Dependabot's bump". The bump came as #282
+  (`python:3.15-slim`, 3.15.3), but changed only the two Dockerfiles, and
+  `tests/test_supply_chain.py` failed it: `make lock` and CI's server tests
+  still ran 3.14 (D-45: the lock is resolved in the image's own Python).
+- **What changed, in one change:** both images (`python:3.15-slim` by digest,
+  from #282); `make lock` and `make lock-mcp`; CI's `python-version` in
+  `test.yml`; the Pixi environment (constraint `<3.16`, `pixi.lock` at 3.15.3,
+  with the conda libraries the solver moved with it); and the proxy test's echo
+  container. The locks regenerated in 3.15 pin the same versions and hashes;
+  only pip-compile's provenance comments changed.
+- **Checked on 3.15 before merging:** every locked package installs and
+  `pip check` passes; the server and MCP suites against PostgreSQL 18 with
+  `REQUIRE_TESTS=1`; both images built and scanned.
+- **Rejected:** staying on 3.14 (D-93 had already decided to move when 3.15.0
+  shipped, and Dependabot would keep proposing it); merging #282 alone (the
+  image would run a Python no test and no lock was made for).
+- Source: Dependabot's #282; the owner's choice of 2026-12-27; D-93.
+- Enforced by: `tests/test_supply_chain.py` (`python_version_drift`, with its
+  mutations), which fails if the images, the lock targets and CI's server tests
+  stop agreeing on one Python. Nothing checks the Pixi environment's Python or
+  the echo container against them: a gap, as it was under D-93.

@@ -1025,8 +1025,12 @@ gcloud run services update chai-api --region="$REGION" --no-default-url
 ### Managed PostgreSQL
 
 Cloud SQL for PostgreSQL with **no public IP**, reached over private
-services access. The tests and the Compose stack run PostgreSQL 18 (D-94), and
-Cloud SQL offers it, so use the same major version. Cloud Run needs both the
+services access. The tests and the Compose stack run PostgreSQL 19 (D-112).
+When this was written (December 2026) Cloud SQL offered 19 only as a preview,
+under pre-GA terms, so use 18 until 19 is generally available, then move with
+Cloud SQL's own major version upgrade. 18 is the version the project tested
+before D-112. `make upgrade-db` is for the Compose stack's own volume and does
+not apply here. Cloud Run needs both the
 Cloud SQL attachment and VPC egress on the same network to reach an instance
 that has only a private IP, and its service account needs the Cloud SQL Client
 role (step 1 below):
@@ -1344,9 +1348,12 @@ aws rds create-db-instance \
   --manage-master-user-password
 ```
 
-The tests and the Compose stack run PostgreSQL 18 (D-94); RDS offers it, so use
-the same major version. A major-only `--engine-version` leaves the minor to RDS:
-check which one you got with `aws rds describe-db-instances`.
+The tests and the Compose stack run PostgreSQL 19 (D-112). When this was
+written (December 2026) RDS offered 19 only in its Database Preview Environment,
+whose instances are deleted after 60 days, so use 18 until 19 is generally
+available, then move with RDS's own major version upgrade. 18 is the version the
+project tested before D-112. A major-only `--engine-version` leaves the minor to
+RDS: check which one you got with `aws rds describe-db-instances`.
 
 `--manage-master-user-password` has RDS create and rotate the master password
 in Secrets Manager, so that password is never typed on a command line. The
@@ -1670,8 +1677,10 @@ az postgres flexible-server create \
   --active-directory-auth Enabled --password-auth Enabled
 ```
 
-The tests and the Compose stack run PostgreSQL 18 (D-94), and Azure lists it as
-supported, so use the same major version. `--public-access None` with `--vnet`
+The tests and the Compose stack run PostgreSQL 19 (D-112). When this was
+written (December 2026) Azure offered 19 only as a preview, so use 18 until 19 is
+generally available, then move with Azure's own major version upgrade. 18 is the
+version the project tested before D-112. `--public-access None` with `--vnet`
 gives the server a private IP and no public endpoint.
 
 The API connects with the password in `APP_DATABASE_URL`, stored in Key Vault. It

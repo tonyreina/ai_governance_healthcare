@@ -29,6 +29,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "verify_backup.py"
 CRYPTO = ROOT / "scripts" / "backup_crypto.sh"
@@ -394,10 +396,14 @@ def main() -> int:
         and vb.container_name() != vb.container_name(),
         vb.container_name(),
     )
+    # Read compose.yaml independently of the script's own regex, so the next major
+    # upgrade needs no edit here and a script that reads the wrong image is noticed.
+    pinned = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    pinned = pinned["services"]["db"]["image"]
     check(
-        "the throwaway database is the production major version",
-        vb.production_image().startswith("postgres:18"),
-        vb.production_image(),
+        "the throwaway database is the production image, digest and all",
+        vb.production_image() == pinned,
+        f"{vb.production_image()} against compose's {pinned}",
     )
 
     work = Path(tempfile.mkdtemp(prefix="chai-vb-"))
@@ -664,6 +670,38 @@ def main() -> int:
 
         missing = verify(str(work / "nope.sql.gz.gpg"))
         check("a file that does not exist fails", missing.returncode != 0)
+
+        print("A dump from a real stack names the serving role (D-113)")
+        # Every production-shaped stack has the restricted serving role (R-74), so its
+        # dump carries GRANT ... TO chai_app. The throwaway is a fresh cluster with no
+        # such role, and the restore used to stop at the first GRANT, so verify-backup
+        # failed for every real backup. A second role whose name needs quoting shows
+        # the roles are read from the dump, not assumed.
+        psql(source, "CREATE ROLE chai_app LOGIN PASSWORD 'not-used-here'")
+        psql(source, 'CREATE ROLE "Read Only" NOLOGIN')
+        psql(source, "GRANT SELECT, INSERT ON projects, project_log TO chai_app")
+        psql(source, 'GRANT SELECT ON projects TO "Read Only"')
+        served = verify(str(make_dump(source, work / "served.sql.gz.gpg")))
+        check(
+            "a dump with GRANTs to the serving role verifies",
+            served.returncode == 0,
+            served.stdout[-600:] + served.stderr[-300:],
+        )
+        check("and leaves nothing running", leftovers() == [], str(leftovers()))
+        check(
+            "the roles a dump names are found, quoted names included",
+            vb.roles_named(
+                [
+                    "GRANT SELECT ON TABLE public.projects TO chai_app;",
+                    'GRANT SELECT ON TABLE public.projects TO "Read Only";',
+                    "ALTER TABLE public.projects OWNER TO chai;",
+                    "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+                    "-- a comment: GRANT x TO nobody;",
+                ]
+            )
+            == {"chai_app", "Read Only", "chai"},
+            str(vb.roles_named([])),
+        )
 
         print("The newest dump is the default, which is what `make verify-backup` runs")
         newest = work / "backups"

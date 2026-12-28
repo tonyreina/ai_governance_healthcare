@@ -48,7 +48,11 @@ with open(os.environ["CALLS"], "a") as f:
     record = {"argv": args, "pgpassword": os.environ.get("PGPASSWORD")}
     f.write(json.dumps(record) + "\n")
 joined = " ".join(args)
-if "ps --format json" in joined or "ps --format" in joined:
+if "config --format json" in joined:
+    print(json.dumps(sc["config"]))
+elif args[:1] == ["run"]:
+    print(sc["scan"])
+elif "ps --format json" in joined or "ps --format" in joined:
     print("\n".join(json.dumps(r) for r in sc["services"]))
 elif "volume inspect" in joined:
     print("/var/lib/docker/volumes/chai-governance_pgdata/_data")
@@ -73,6 +77,23 @@ elif "wget" in joined:
     print("<!doctype html><html></html>")
 """
 
+# What `docker compose config` resolves the db service to, and what the volume holds
+# (the scan upgrade_db.py runs in a container). The default is a stack on its pin.
+PIN = 19
+CONFIG = {
+    "services": {
+        "db": {
+            "image": f"postgres:{PIN}@sha256:" + "a" * 64,
+            "environment": {"POSTGRES_USER": "chai", "POSTGRES_DB": "chai"},
+            "volumes": [
+                {"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql"}
+            ],
+        }
+    },
+    "volumes": {"pgdata": {"name": "chai-governance_pgdata"}},
+}
+ON_PIN = f"cluster {PIN}/docker {PIN}"
+
 HEALTH = {
     "restricted": '{"status":"ok","db_role":"restricted"}',
     "owner": '{"status":"ok","db_role":"owner"}',
@@ -93,6 +114,7 @@ def doctor(
     sole_owners: int = 0,
     block_types: str | None = None,
     growth: str = "0|0|0|0|0",
+    scan: str = ON_PIN,
 ):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -126,6 +148,8 @@ def doctor(
                         "logins": logins,
                         "sole_owners": sole_owners,
                         "growth": growth,
+                        "config": CONFIG,
+                        "scan": scan,
                     }
                 ),
                 "CALLS": str(calls),
@@ -151,6 +175,47 @@ def main() -> int:
         "and that the restricted login works",
         "accepts APP_POSTGRES_PASSWORD" in done.stdout,
         done.stdout[-400:],
+    )
+
+    print("Which PostgreSQL the volume holds, against the pin (R-81)")
+    check(
+        "a volume on the pin is reported as such",
+        f"the database volume is on PostgreSQL {PIN}, as pinned" in done.stdout,
+        done.stdout[-600:],
+    )
+    done, _ = doctor(
+        HEALTH["restricted"],
+        {"chai": True, "chai_app": True},
+        scan="cluster 18/docker 18",
+    )
+    check(
+        "a volume of the previous major fails doctor and names make upgrade-db",
+        done.returncode == 1
+        and f"holds PostgreSQL 18; compose.yaml pins {PIN}" in done.stdout
+        and "make upgrade-db" in done.stdout,
+        done.stdout[-600:],
+    )
+    done, _ = doctor(
+        HEALTH["restricted"],
+        {"chai": True, "chai_app": True},
+        scan="cluster 20/docker 20",
+    )
+    check(
+        "a volume newer than the pin fails doctor and says it is a downgrade",
+        done.returncode == 1 and "downgrade" in done.stdout,
+        done.stdout[-600:],
+    )
+    done, _ = doctor(
+        HEALTH["restricted"],
+        {"chai": True, "chai_app": True},
+        scan=f"{ON_PIN}\nkept 18/docker.pre-{PIN}",
+    )
+    check(
+        "data an upgrade set aside is a warning naming cleanup, not a failure",
+        done.returncode == 0
+        and f"18/docker.pre-{PIN}" in done.stdout
+        and "make upgrade-db-cleanup" in done.stdout,
+        done.stdout[-600:],
     )
 
     print("The API serves as the owner: the guarantees bind bugs only")

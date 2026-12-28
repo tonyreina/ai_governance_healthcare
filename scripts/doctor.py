@@ -31,6 +31,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from preflight import ENV_FILE, read_env
+from upgrade_db import (
+    PREVIOUS_IMAGES,
+    DockerOps,
+    Layout,
+    Stack,
+    assert_never,
+    assess,
+    major_of,
+)
 
 COMPOSE = ["docker", "compose"]
 VOLUME = "chai-governance_pgdata"
@@ -117,6 +126,49 @@ class Doctor:
                 )
             else:
                 self.fail(f"{name} is {detail}", f"docker compose logs {name}")
+
+    def check_layout(self) -> None:
+        """Which PostgreSQL major the volume holds, against the pin (R-81, D-112).
+
+        After the pin is raised, the db image refuses an older major's cluster with a
+        generic message, and the stack is down. This names the cause and the fix."""
+        try:
+            stack = Stack.load(COMPOSE)
+            volume = DockerOps(stack).scan()
+            target = major_of(stack.image)
+        except (RuntimeError, ValueError, KeyError, StopIteration) as exc:
+            say(WARN, "could not read which PostgreSQL the volume holds", str(exc))
+            return
+        found = assess(volume, target, PREVIOUS_IMAGES)
+        match found.layout:
+            case Layout.CURRENT:
+                say(OK, f"the database volume is on PostgreSQL {target}, as pinned")
+            case Layout.EMPTY:
+                say(OK, "the database volume holds no cluster yet")
+            case Layout.UPGRADE:
+                self.fail(
+                    f"the database volume holds PostgreSQL {found.old}; compose.yaml "
+                    f"pins {target}",
+                    "The db service will not start until the data is moved:",
+                    "  make upgrade-db       (dump, verify, restore; the old cluster "
+                    "is kept)",
+                    "See docs/self-hosting.md, Upgrading PostgreSQL (R-81).",
+                )
+            case Layout.NEWER | Layout.AMBIGUOUS | Layout.UNSUPPORTED:
+                self.fail(
+                    "the database volume does not match the PostgreSQL pin",
+                    found.why + ".",
+                    "See docs/self-hosting.md, Upgrading PostgreSQL (R-81).",
+                )
+            case _:
+                assert_never(found.layout)
+        if volume.kept:
+            say(
+                WARN,
+                "an earlier upgrade set data aside in the volume",
+                *volume.kept,
+                "Once you are satisfied with the upgrade: make upgrade-db-cleanup",
+            )
 
     def check_password(self, env: dict[str, str], services: dict[str, dict]) -> None:
         """The reason this script exists.
@@ -529,6 +581,7 @@ def main() -> int:
     doctor = Doctor()
     services = doctor.services()
     doctor.check_running(services)
+    doctor.check_layout()
     doctor.check_password(env, services)
     doctor.check_app_password(env, services)
     doctor.check_sole_owners(env, services)

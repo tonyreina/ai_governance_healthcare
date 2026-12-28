@@ -3488,7 +3488,9 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
 
 ### D-94 PostgreSQL 18, with the 18 image's data layout, and no upgrade procedure
 
-- Status: Accepted: the owner's decision of 2026-10-12.
+- Status: Accepted: the owner's decision of 2026-10-12. **Superseded by
+  D-112** for the major version (18 becomes 19) and for "no upgrade procedure";
+  the image's data layout (the volume at `/var/lib/postgresql`, no `PGDATA`) stands.
 - **Decided (owner).** Move the database from PostgreSQL 17 to 18 now. In the
   owner's words: "we haven't deployed any real servers so upgrading to 18 now is
   fine and we don't need instructions for updating the existing dbs (because
@@ -4253,3 +4255,91 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
   mutations), which fails if the images, the lock targets and CI's server tests
   stop agreeing on one Python. Nothing checks the Pixi environment's Python or
   the echo container against them: a gap, as it was under D-93.
+
+### D-112 PostgreSQL 19, and `make upgrade-db` to move a volume by dump and restore
+
+- Status: Accepted (the owner, 2026-12-28, #287). Supersedes D-94's major version
+  and its "no upgrade procedure". D-94's layout and D-14's pinned major stand.
+- **Decided (owner).** Move to PostgreSQL 19 (Dependabot's #278), and since real
+  18 deployments must be kept, ship a tested procedure. D-94 shipped none only
+  because no real servers existed then.
+- **Checked before deciding (2026-12-28):** the server suite (923) and the MCP
+  suite (276) pass against 19.0 with `REQUIRE_TESTS=1`; #278's own CI run brought
+  the whole Compose stack up on 19 and passed end to end. The application needed
+  no change. On a volume holding an 18 cluster, the 19 image refuses to start and
+  leaves the data untouched (its entrypoint searches `/var/lib/postgresql`,
+  `.../data` and `.../*/docker`, and only while its own directory is empty).
+- **How it moves: dump and restore** (`scripts/upgrade_db.py`, R-81). Stop the
+  stack; dump the old cluster with the old image, no network, encrypted into
+  `backups/`; restore that into a throwaway of the new major (`verify-backup`) and
+  stop if it fails; move `18/docker` to `18/docker.pre-19`, which the image does
+  not search; start `db` (initdb with the stack's settings and password rule);
+  recreate the roles the dump grants to from `pg_dumpall --roles-only` of the old
+  cluster, password hashes included, held in memory only; restore; compare rows,
+  triggers, roles and the `pg_hba` rule with the old cluster. The migrate job is
+  not run during the move: it needs the proxy's manifest and could apply newer
+  migrations before the old data is restored. The next `make up` runs it as usual.
+- **The old image is pinned in the script** (`PREVIOUS_IMAGES`, by digest, R-43).
+  Dependabot does not watch it and Trivy does not scan it; it runs only for the
+  dump, with no network, on data already on the host. A test fails if an entry is
+  not digest-pinned.
+- **Managed databases.** When this was written AWS RDS, Cloud SQL and Azure each
+  offered 19 only in preview. `docs/deploy.md` says to run 18 there until 19 is
+  generally available and then use the provider's own upgrade, which departs
+  from "use the same major as the tests" until then. 18 is what CI ran before this
+  change.
+- **Rejected.**
+    - *`pg_upgrade --link` in place.* Shown working in review with the official
+      19 image plus PGDG's `postgresql-18`, but it needs a second image to build,
+      pin and scan, and it does not carry over `pg_hba.conf`: the image's
+      `host all all all scram-sha-256` line (D-18) was gone, so the API could not
+      connect, and a hand fix risks `trust`. It also gave the cluster a new system
+      identifier, so it has no identity advantage over a dump (D-76). The data is
+      small enough that a dump takes seconds.
+    - *A third-party upgrade image* (`tianon/postgres-upgrade`, `pgautoupgrade`):
+      a new supply-chain dependency for a step the existing tools already do.
+    - *Telling operators to `make backup` before pulling the release.* Data
+      written between that backup and the upgrade would be lost, and nothing
+      would check the order.
+    - *Running the migrate job before the restore to create the serving role.* It
+      needs the manifest, and on a newer checkout it would apply migrations the
+      dump then partly overwrites, leaving `schema_migrations` behind the schema.
+    - *Deleting the old cluster after a successful upgrade.* The way back would
+      then be only the dump; cleanup is a separate step that asks first.
+- Notes. D-23's "PostgreSQL 17 service container" and comments recording what was
+  run at the time stay as they are. `tests/test_verify_backup.py` now compares the
+  throwaway's image with compose.yaml's, so the next major needs no edit there.
+- Source: the owner's decision of 2026-12-28 (#287); Dependabot's #278; D-14,
+  D-18, D-43, D-76, D-94; provider pages for RDS, Cloud SQL and Azure as of
+  2026-12-28.
+- Enforced by: `tests/test_workflows.py` (CI's Postgres matches the compose pin),
+  `tests/test_compose_isolation.py` (layout), `tests/test_verify_backup.py` (the
+  throwaway is compose.yaml's image), `tests/test_upgrade_db_stack.py` and
+  `tests/test_upgrade_db.py` (R-81), `tests/test_doctor.py`. Nothing checks
+  `docs/deploy.md`'s statement about the providers: it is dated, and is a gap.
+
+### D-113 `verify-backup` creates the roles a dump names before restoring it
+
+- Status: Accepted (found while building D-112, 2026-12-28; fixed in the same
+  change, which the owner asked for).
+- **The bug.** A dump of a stack with the restricted serving role (R-74) carries
+  `GRANT ... TO chai_app`. Roles live in the cluster, not the database, so the
+  throwaway (a fresh cluster) had none, and the restore stopped at the first GRANT
+  with `role "chai_app" does not exist` under `ON_ERROR_STOP`. So `make
+  verify-backup` failed for every production-shaped backup, and R-41 and claim
+  C-61 were not true of real backups. Its tests built their source database
+  without the role, so nothing noticed.
+- **The fix.** A first pass over the dump collects every role it GRANTs to,
+  REVOKEs from or makes an owner (`roles_named`), and each one the throwaway lacks
+  is created `NOLOGIN` before the restore. Nothing can log in as it, and the
+  cluster is discarded with the container.
+- **Rejected.** Creating only `chai_app` (`APP_POSTGRES_USER` can name another
+  role, and is not in the host's environment); restoring without `ON_ERROR_STOP`
+  (a restore that skips errors is the failure the check exists to catch);
+  `pg_dump --no-privileges` in `make backup` (the GRANTs are part of what a
+  restore must bring back).
+- Source: found 2026-12-28 by restoring a dump with a serving role into a fresh
+  PostgreSQL 19; R-41; D-43.
+- Enforced by: `tests/test_verify_backup.py` ("a dump with GRANTs to the serving
+  role verifies", shown failing with `role "chai_app" does not exist` before the
+  fix; "the roles a dump names are found, quoted names included").

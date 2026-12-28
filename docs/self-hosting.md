@@ -16,7 +16,7 @@ does hold: personal data about the staff who use it.
 |---|---|
 | `proxy` | The front door, and the only service reachable from outside. It serves the dashboard, forwards `/api`, and owns the identity header |
 | `api` | The FastAPI service. It never authenticates anyone: it reads identity from the header the proxy sets |
-| `db` | PostgreSQL 18, on a network with no route off the host |
+| `db` | PostgreSQL 19, on a network with no route off the host |
 | `migrate` | A one-shot job that applies the schema and creates the restricted database role the API serves as |
 
 What you provide: a host, a sign-in in front of the proxy (single sign-on, or an
@@ -62,6 +62,7 @@ literal `IDENTITY_NAME_SOURCE`, which is only a display name.
 | `make doctor` | Diagnoses a stack that is up but not working: passwords, the restricted role, table growth, what sits under the volume |
 | `make check-isolation` | Asserts the network isolation the security model rests on |
 | `make backup`, `make verify-backup`, `make restore` | Encrypted dumps, a restore test into a throwaway database, and a guarded restore. See [Backups](#backups-make-backup-is-a-tool-not-a-backup-strategy) |
+| `make upgrade-db`, `make upgrade-db-rollback`, `make upgrade-db-cleanup` | Move the database to a newly pinned PostgreSQL major, keeping the old cluster until you are satisfied. See [Upgrading PostgreSQL](#upgrading-postgresql) |
 | `make reapply-purges` | Re-applies erasures after a restore ([Privacy and retention](privacy.md#a-restore-brings-purged-content-back)) |
 | `make dispose` | Reports records past their retention period; `APPLY=1 BY=<name>` disposes of them ([Privacy and retention](privacy.md#disposal-at-the-end-of-the-period)) |
 | `make agent-tokens` | Lists agent tokens, or revokes them: `REVOKE=1 TOKEN=<id>`, `WHO=<user>` or `ALL=1` ([The agent API](agent-api.md#revoking-tokens)) |
@@ -430,6 +431,57 @@ long it takes is your real restore time, which is the number to write down.
 `make restore` overwrites the live database with a dump, so it asks you to type
 `YES` first (`CONFIRM=YES` skips the question for automation). Practice the
 restore somewhere that is not production before you need it.
+
+### Upgrading PostgreSQL
+
+PostgreSQL cannot read another major version's data files. When a release raises
+the pinned major (18 to 19 in D-112), the `db` service refuses to start on a volume
+that still holds the old one, and its log names `/var/lib/postgresql/18/docker`.
+`make doctor` says the same thing in plain words. Nothing is lost: the old data
+is untouched until you move it.
+
+Move it with one command, with `BACKUP_PASSPHRASE` set as for `make backup`:
+
+```bash
+make upgrade-db
+```
+
+It asks you to type `YES` (`CONFIRM=YES` for automation), then:
+
+1. stops the stack, so nothing is written during the move;
+2. starts the old major's image on the volume, with no network, and dumps it into
+   `backups/<time>-pre-pg19.sql.gz.gpg`, encrypted like `make backup`'s, mode 600;
+3. restores that dump into a throwaway database of the new major
+   (`make verify-backup`), and stops if the tables, rows or append-only triggers
+   do not come back. Up to here, nothing on the volume has changed;
+4. moves the old cluster aside inside the volume (`18/docker` becomes
+   `18/docker.pre-19`), where the new image no longer finds it;
+5. starts the new major with the stack's own settings, recreates the restricted
+   serving role with the password it had, and restores the dump;
+6. checks that every table has the rows it had, that the append-only triggers
+   fire, that the serving role is unchanged, and that remote connections still
+   need a scram-sha-256 password.
+
+Then clear `RETIREMENT_RULES_ACK` in `.env` if it is set (a restored database is
+a new database to the acknowledgment, as above), run `make up` and `make doctor`,
+and use the dashboard. While you check, the old cluster is still on the volume:
+
+| | |
+|---|---|
+| `make upgrade-db-rollback` | Puts the old cluster back. Anything written on the new major since the upgrade is **not** carried back (it stays set aside). Then pin the previous `postgres` image again in `compose.yaml` and run `make up` |
+| `make upgrade-db-cleanup` | Deletes what the upgrade set aside, once you are satisfied. It asks for `YES`, and refuses while the pinned major has no live cluster |
+
+The dump in `backups/` is a backup like any other: keep it until you no longer
+need the way back.
+
+What it does not cover: a managed database (`DATABASE_URL`) upgrades with the
+provider's own major version upgrade, not this; and it moves only from a major it
+has a pinned image for (`PREVIOUS_IMAGES` in `scripts/upgrade_db.py`). From an
+older one, run `make backup` on a checkout that still pins it, then
+`make restore` on the new one. The move is a dump and restore rather than an
+in-place `pg_upgrade`: `pg_upgrade` would need an image with both majors, and it
+does not carry over the rule that makes remote connections give a password, so
+the API would be locked out (D-112).
 
 ### Encryption at rest
 

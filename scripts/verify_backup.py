@@ -219,17 +219,44 @@ def docker(*args: str, stdin: bytes | None = None) -> subprocess.CompletedProces
     return subprocess.run(["docker", *args], input=stdin, capture_output=True)
 
 
-def stream_restore(dump: Path, container: str) -> list[str]:
-    """dump -> (decrypt) -> gunzip -> psql, and the exit status of EVERY stage.
+# A role a dump names: after TO in a GRANT, FROM in a REVOKE, OWNER TO in an ALTER,
+# or GRANTED BY. One identifier, plain or double-quoted, as pg_dump writes it.
+_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_ROLE_LISTS = re.compile(
+    rf"^(?:GRANT\b.*?\bTO|REVOKE\b.*?\bFROM)\s+({_IDENT}(?:\s*,\s*{_IDENT})*)"
+    rf"|\bOWNER TO\s+({_IDENT})"
+    rf"|\bGRANTED BY\s+({_IDENT})"
+)
+_ONE = re.compile(_IDENT)
 
-    A pipeline's status is its last command's, which is how a failed decrypt used to
-    look like a successful restore. Each stage is checked here.
-    """
-    problems: list[str] = []
+
+def _unquote(ident: str) -> str:
+    return ident[1:-1].replace('""', '"') if ident.startswith('"') else ident
+
+
+def roles_named(lines) -> set[str]:
+    """Every role a dump GRANTs to, REVOKEs from or makes an owner, except PUBLIC.
+
+    A dump of a real stack names the restricted serving role (R-74), which lives in
+    the cluster, not in the database, so a fresh throwaway does not have it and the
+    restore stops at the first GRANT to it (D-113)."""
+    roles: set[str] = set()
+    for line in lines:
+        if line.startswith("--"):
+            continue
+        for match in _ROLE_LISTS.finditer(line):
+            for group in match.groups():
+                if group:
+                    roles.update(_unquote(i) for i in _ONE.findall(group))
+    roles.discard("PUBLIC")
+    return roles
+
+
+def _plain_stages(dump: Path) -> tuple[list[tuple[str, subprocess.Popen]], object]:
+    """(decrypt) -> gunzip, started; the stages and gunzip's stdout."""
     stages: list[tuple[str, subprocess.Popen]] = []
+    source = None
     if dump.name.endswith(".gpg"):
-        if not os.environ.get("BACKUP_PASSPHRASE"):
-            return ["BACKUP_PASSPHRASE is not set, so the dump cannot be decrypted"]
         first = subprocess.Popen(
             [str(CRYPTO), "decrypt", str(dump)],
             stdout=subprocess.PIPE,
@@ -237,8 +264,6 @@ def stream_restore(dump: Path, container: str) -> list[str]:
         )
         stages.append(("decrypt", first))
         source = first.stdout
-    else:
-        source = None
     gunzip = subprocess.Popen(
         ["gunzip", "-c"] + ([] if source else [str(dump)]),
         stdin=source,
@@ -248,38 +273,76 @@ def stream_restore(dump: Path, container: str) -> list[str]:
     stages.append(("gunzip", gunzip))
     if source:
         source.close()
-    psql = subprocess.Popen(
-        [
-            "docker",
-            "exec",
-            "-i",
-            container,
-            "psql",
-            "-U",
-            "chai",
-            "-d",
-            "chai",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-q",
-            "-f",
-            "-",
-        ],
-        stdin=gunzip.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    stages.append(("restore", psql))
-    gunzip.stdout.close()
-    outputs = {name: proc.communicate() for name, proc in reversed(stages)}
+    return stages, gunzip.stdout
+
+
+def dump_roles(dump: Path) -> tuple[set[str], list[str]]:
+    """The roles ``dump`` names, read in a first pass, and any stage that failed."""
+    if dump.name.endswith(".gpg") and not os.environ.get("BACKUP_PASSPHRASE"):
+        return set(), ["BACKUP_PASSPHRASE is not set, so the dump cannot be decrypted"]
+    stages, out = _plain_stages(dump)
+    roles = roles_named(line.decode("utf-8", "replace") for line in out)
+    out.close()
+    return roles, _stage_problems(stages)
+
+
+def _stage_problems(stages: list[tuple[str, subprocess.Popen]]) -> list[str]:
+    """Wait for every stage, last first, and name each one that failed."""
+    errors = {name: proc.communicate()[1] for name, proc in reversed(stages)}
+    problems = []
     for name, proc in stages:
         if proc.returncode != 0:
-            tail = outputs[name][1].decode("utf-8", "replace").strip().splitlines()
+            tail = errors[name].decode("utf-8", "replace").strip().splitlines()
             problems.append(
                 f"the {name} step failed (exit {proc.returncode})"
                 + (f": {tail[-1][:200]}" if tail else "")
             )
     return problems
+
+
+def create_roles(container: str, roles: set[str]) -> None:
+    """Create each role the throwaway lacks, NOLOGIN: the GRANTs then restore, and
+    nothing can log in as it. The cluster is discarded with the container."""
+    for role in sorted(roles):
+        literal = "'" + role.replace("'", "''") + "'"
+        ident = '"' + role.replace('"', '""') + '"'
+        psql_value(
+            container,
+            "DO $chai$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+            f"{literal}) THEN CREATE ROLE {ident} NOLOGIN; END IF; END $chai$",
+        )
+
+
+def restore_command(container: str) -> list[str]:
+    """psql in the throwaway, as its owner, stopping at the first error."""
+    return [
+        "docker", "exec", "-i", container,
+        "psql", "-U", "chai", "-d", "chai", "-v", "ON_ERROR_STOP=1", "-q", "-f", "-",
+    ]  # fmt: skip
+
+
+def stream_restore(
+    dump: Path, container: str, command: list[str] | None = None
+) -> list[str]:
+    """dump -> (decrypt) -> gunzip -> psql, and the exit status of EVERY stage.
+
+    A pipeline's status is its last command's, which is how a failed decrypt used to
+    look like a successful restore. Each stage is checked here. ``command`` is the
+    psql that reads the dump on stdin; by default the throwaway's
+    (``restore_command``). `make upgrade-db` passes the stack's own (R-81).
+    """
+    if dump.name.endswith(".gpg") and not os.environ.get("BACKUP_PASSPHRASE"):
+        return ["BACKUP_PASSPHRASE is not set, so the dump cannot be decrypted"]
+    stages, plain = _plain_stages(dump)
+    psql = subprocess.Popen(
+        command or restore_command(container),
+        stdin=plain,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stages.append(("restore", psql))
+    plain.close()
+    return _stage_problems(stages)
 
 
 def psql_value(container: str, sql: str) -> str:
@@ -289,24 +352,24 @@ def psql_value(container: str, sql: str) -> str:
     return done.stdout.decode().strip()
 
 
-def inspect(container: str) -> Report:
+def inspect(container: str, query=None) -> Report:
+    """What the database in ``container`` holds. ``query`` runs one SQL statement and
+    returns its text; by default psql in the throwaway. `make upgrade-db` passes one
+    for the stack's own database (R-81)."""
+    q = query or (lambda sql: psql_value(container, sql))
     report = Report()
     present = set(
-        psql_value(
-            container,
+        q(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
         ).split()
     )
     for table in REPORTED_TABLES:
         if table in present:
-            report.counts[table] = int(
-                psql_value(container, f"SELECT count(*) FROM {table}")
-            )
+            report.counts[table] = int(q(f"SELECT count(*) FROM {table}"))
     # tgenabled: O fires in a normal session, A always; D (disabled) and R (replica
     # only) do not fire for the API or the owner, so they do not count as present.
     firing = ", ".join(f"'{state}'" for state in FIRING)
-    triggers = psql_value(
-        container,
+    triggers = q(
         f"SELECT c.relname || ' ' || count(*) FILTER (WHERE t.tgenabled IN ({firing}))"
         f" || ' ' || count(*) FILTER (WHERE t.tgenabled NOT IN ({firing}))"
         " FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
@@ -319,15 +382,14 @@ def inspect(container: str) -> Report:
         if int(disabled):
             report.disabled_triggers[name] = int(disabled)
     if "schema_migrations" in present:
-        report.migrations = psql_value(
-            container, "SELECT version FROM schema_migrations ORDER BY version"
+        report.migrations = q(
+            "SELECT version FROM schema_migrations ORDER BY version"
         ).split()
     if RULES_TABLE in present:
         report.rules = [
             tuple(r)
             for r in json.loads(
-                psql_value(
-                    container,
+                q(
                     "SELECT coalesce(json_agg(json_build_array(framework_id, gate_id,"
                     " decision) ORDER BY framework_id, gate_id, decision), '[]')"
                     f" FROM {RULES_TABLE}",
@@ -335,14 +397,13 @@ def inspect(container: str) -> Report:
             )
         ]
     if RULES_HISTORY in present:
-        latest = json.loads(psql_value(container, LATEST_CHANGE))
+        latest = json.loads(q(LATEST_CHANGE))
         if latest is not None:
             report.latest_change = int(latest[0])
             report.latest_rules = [tuple(r) for r in latest[1]]
     if RULES_MIGRATION in report.migrations and RULES_TABLE in present:
         report.unruled = json.loads(
-            psql_value(
-                container,
+            q(
                 "SELECT coalesce(json_object_agg(f, n), '{}') FROM ("
                 " SELECT record_framework(p.doc) AS f, count(*) AS n FROM projects p"
                 f" WHERE NOT EXISTS (SELECT 1 FROM {RULES_TABLE} r"
@@ -416,7 +477,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         container = start_container()
         wait_ready(container)
-        problems = stream_restore(dump, container)
+        roles, problems = dump_roles(dump)
+        if not problems:
+            create_roles(container, roles)
+            problems = stream_restore(dump, container)
         report = Report()
         if not problems:
             report = inspect(container)

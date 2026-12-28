@@ -146,7 +146,8 @@ def no_mcp_pytest(workflow: dict) -> list[str]:
     ):
         problems.append("the server job does not run pytest from mcp/")
     if not any(
-        "pip install" in s.get("run", "") and "mcp[dev]" in s["run"] for s in steps
+        INSTALL_SCRIPT in s.get("run", "") and "mcp" in s["run"].split()[1:]
+        for s in steps
     ):
         problems.append("the server job does not install the MCP service's package")
     return problems
@@ -570,6 +571,61 @@ def security_filter_problems(workflow: dict) -> list[str]:
     return problems
 
 
+INSTALL_SCRIPT = "scripts/ci_install_locked.sh"
+# The lines the install script must keep, in this order (D-109): the lock by hash,
+# the project and its test tools, the lock again, and pip check.
+INSTALL_SEQUENCE = (
+    'pip install --require-hashes --no-deps "${locks[@]}"',
+    'pip install "${projects[@]}"',
+    'pip install --require-hashes --no-deps "${locks[@]}"',
+    "pip check",
+)
+
+
+def unlocked_installs(workflow: dict) -> list[str]:
+    """CI installs a Python package only through the locked install (D-109).
+
+    A bare `pip install -e "server[dev]"` resolves the newest release in the
+    pyproject range, so the tests ran on packages no image shipped (mcp 2.4 while
+    the image held 2.3.0). Every job that runs pytest from server/ or mcp/ must
+    install that directory with the script.
+    """
+    problems = []
+    for name, job in jobs(workflow).items():
+        steps = job.get("steps", [])
+        installed: set[str] = set()
+        for step in steps:
+            run = step.get("run", "")
+            if re.search(r"\bpip3? install\b", run):
+                problems.append(
+                    f"{name}: installs with pip directly, not {INSTALL_SCRIPT}"
+                )
+            for line in run.splitlines():
+                words = line.split()
+                if words and words[0] == INSTALL_SCRIPT:
+                    installed.update(words[1:])
+        for step in steps:
+            where = step.get("working-directory")
+            runs_pytest = "pytest" in step.get("run", "")
+            if where in ("server", "mcp") and runs_pytest and where not in installed:
+                problems.append(f"{name}: runs pytest in {where}/ without its lock")
+    return problems
+
+
+def install_script_problems(text: str) -> list[str]:
+    """The script does what D-109 says: lock, project, lock again, pip check."""
+    lines = [line.strip() for line in text.splitlines()]
+    at = -1
+    for want in INSTALL_SEQUENCE:
+        try:
+            at = lines.index(want, at + 1)
+        except ValueError:
+            return [f"{INSTALL_SCRIPT} no longer runs {want!r} in its place"]
+    if "set -euo pipefail" not in lines:
+        return [f"{INSTALL_SCRIPT} does not stop at the first failure"]
+    return []
+
+
 def every_rule(
     workflow: dict, tasks: dict, files: list[str], compose: dict
 ) -> list[str]:
@@ -578,6 +634,7 @@ def every_rule(
         *orphan_tests(tasks, files),
         *no_server_pytest(workflow),
         *no_mcp_pytest(workflow),
+        *unlocked_installs(workflow),
         *server_matrix_problems(workflow),
         *proxy_mcp_shard_problems(workflow),
         *browser_job_problems(workflow),
@@ -729,7 +786,7 @@ def main() -> int:
     jobs(broken)[SERVER_JOB]["steps"] = [
         s
         for s in jobs(broken)[SERVER_JOB]["steps"]
-        if "mcp[dev]" not in s.get("run", "")
+        if s.get("run", "") != f"{INSTALL_SCRIPT} mcp"
     ]
     check("the MCP package not installed is noticed", bool(no_mcp_pytest(broken)))
 
@@ -1110,6 +1167,56 @@ def main() -> int:
     check(
         "the weekly image scan dropped is noticed",
         bool(security_filter_problems(broken)),
+    )
+
+    print("The locked install (D-109)")
+    script = (ROOT / INSTALL_SCRIPT).read_text(encoding="utf-8")
+    check(
+        f"{INSTALL_SCRIPT} installs the lock, the project, the lock again, then checks",
+        not install_script_problems(script),
+        "; ".join(install_script_problems(script)),
+    )
+    script_lines = script.splitlines()
+    at, positions = -1, []
+    for want in INSTALL_SEQUENCE:
+        at = next(
+            n
+            for n in range(at + 1, len(script_lines))
+            if script_lines[n].strip() == want
+        )
+        positions.append(at)
+    for step, n in enumerate(positions, 1):
+        cut = "\n".join(script_lines[:n] + script_lines[n + 1 :])
+        check(
+            f"the script without step {step} ({script_lines[n].strip()!r}) is noticed",
+            bool(install_script_problems(cut)),
+        )
+    check(
+        "the script without hash checking is noticed",
+        bool(install_script_problems(script.replace("--require-hashes ", ""))),
+    )
+    check(
+        "the script that does not stop at a failure is noticed",
+        bool(install_script_problems(script.replace("set -euo pipefail", ""))),
+    )
+
+    broken = copy.deepcopy(workflow)
+    for step in jobs(broken)[SERVER_JOB]["steps"]:
+        if step.get("run") == f"{INSTALL_SCRIPT} server":
+            step["run"] = 'pip install -e "server[dev]"'
+    check(
+        "the server installed from its pyproject range again is noticed",
+        any("installs with pip directly" in p for p in unlocked_installs(broken)),
+    )
+    broken = copy.deepcopy(workflow)
+    jobs(broken)["docs"]["steps"] = [
+        s
+        for s in jobs(broken)["docs"]["steps"]
+        if s.get("run") != f"{INSTALL_SCRIPT} server"
+    ]
+    check(
+        "pytest run in server/ with nothing installed from its lock is noticed",
+        any("docs: runs pytest in server/" in p for p in unlocked_installs(broken)),
     )
 
     print()

@@ -4153,3 +4153,37 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
   `::test_a_flood_of_bad_requests_is_a_bounded_amount_of_log` (every request
   written or counted, in the real process); a mutant for each mechanism in
   `mcp/tests/test_mcp_mutations.py`.
+
+### D-109 CI tests the packages the images ship, installed from their locks
+
+- Status: Accepted (the owner's instruction of 2026-12-27, "switch CI to
+  install the locked requirements").
+- CI installed each package with `pip install -e "<dir>[dev]"`, which resolves
+  the newest release in the `pyproject.toml` range. The images install the
+  hash-pinned `requirements.txt`. So the tests ran on packages no image shipped:
+  `mcp` 2.4 reached CI, and broke three MCP tests, while the image held 2.3.0.
+- **What changed:** every CI install goes through
+  `scripts/ci_install_locked.sh <dir>`: the lock by hash, then the project and
+  its test tools, then the lock again (so a test tool cannot move a locked
+  package), then `pip check`. The `pip` cache key includes the locks. A new
+  release now reaches CI only as a Dependabot change to a lock, the same change
+  that reaches the image.
+- **Rejected:** the lock as a pip constraints file (pip turns hash checking on
+  for the whole install, and an editable project has no file to hash);
+  a second, dev lock per package (a third copy of the runtime pins to keep in
+  step, for the test tools only); leaving CI on the ranges to hear of new
+  releases early (that is Dependabot's job, and a red check on every PR that
+  changes nothing is the cost #285 paid).
+- **Not locked:** the test tools (pytest, pytest-asyncio) still resolve within
+  their ranges. They are not shipped, and `pip check` fails if one cannot live
+  with the lock.
+- **With two directories** (the MCP leg installs `server`, then `mcp`), the
+  later lock wins a package both pin. The pins agree today; if a Dependabot
+  group moves one, `pip check` fails rather than hiding the conflict.
+- Source: the `server (mcp, PostgreSQL 18)` failures on the Dependabot PRs
+  (run 50466644510); the owner's instruction of 2026-12-27.
+- Enforced by: `tests/test_workflows.py` (`pixi run test-workflows`), which
+  fails if a step in `test.yml` runs `pip install` directly, if a job runs
+  pytest in `server/` or `mcp/` without installing that directory's lock, or if
+  the script loses a step of the sequence, hash checking or `set -euo pipefail`,
+  each shown by a mutation.

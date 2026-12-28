@@ -4125,3 +4125,31 @@ Entry shape: the decision, why, what was rejected, and where it comes from.
   request of 2026-11-03.
 - Enforced by: `tests/test_proxy_image.py` (`pixi run test-proxy-image`) for
   go-jose; the image scan for the Alpine packages.
+
+### D-108 The MCP log says what a flood dropped even when nothing follows it
+
+- Status: Accepted (the owner's request of 2026-12-27 to fix the failing pull
+  requests; extends the log bound of C-141 and does not supersede it).
+- `docs/mcp.md` says "the count of dropped lines is logged when the flood ends",
+  but the count rode only on the next record written. A flood that ended
+  before the bucket refilled had no next record, so the count was never said.
+  CI saw it: the flood test found no "records dropped" line on a runner fast
+  enough to finish the flood inside one refill.
+- **What changed:** `chai_mcp.logs.Bound` still notes the count on the next record,
+  and also writes it on a line of its own (fixed words and a number, past the
+  filters) once `QUIET_SECONDS` (1 s) pass after a drop with nothing written, and
+  when the app's lifespan shutdown completes (`chai_mcp.asgi`, `flush_dropped`).
+  At most one line more a second, so the log stays bounded.
+- **Rejected:** flushing in the handler's `close` or with `atexit` (uvicorn
+  re-raises SIGTERM once it has shut down, so a stopped container never runs
+  either: measured, the count was still lost); only the timer (a service
+  stopped within a second of a flood would lose the count); loosening the test
+  to accept a missing count (the sentence in the docs would stay false).
+- Source: the `server (mcp, PostgreSQL 18)` job on PR #283 (run 50466644510); the
+  owner's request of 2026-12-27.
+- Enforced by:
+  `mcp/tests/test_mcp_abuse.py::test_a_flood_that_ends_in_silence_still_says_what_it_lost`,
+  `::test_a_stopping_service_says_what_it_dropped`, and
+  `::test_a_flood_of_bad_requests_is_a_bounded_amount_of_log` (every request
+  written or counted, in the real process); a mutant for each mechanism in
+  `mcp/tests/test_mcp_mutations.py`.

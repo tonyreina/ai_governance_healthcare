@@ -140,9 +140,64 @@ async def test_input_schemas_are_exactly_the_documented_ones(api: FakeAPI) -> No
     assert set(tools["get_project"].input_schema["properties"]) == {"ref"}
     assert tools["get_project"].input_schema["required"] == ["ref"]
     # The result schemas are the models, which are what a response is checked against.
-    assert tools["whoami"].output_schema == models.Whoami.model_json_schema()
-    assert tools["get_project"].output_schema == models.Project.model_json_schema()
-    assert tools["list_portfolio"].output_schema == models.Portfolio.model_json_schema()
+    # Compared without "title": from mcp 2.4 the SDK publishes the schema without the
+    # per-property titles pydantic generates. A title is a label and constrains nothing;
+    # every constraint (type, pattern, format, required, additionalProperties) must match.
+    for name, model in (
+        ("whoami", models.Whoami),
+        ("get_project", models.Project),
+        ("list_portfolio", models.Portfolio),
+    ):
+        assert without_titles(tools[name].output_schema) == without_titles(
+            model.model_json_schema()
+        ), name
+
+
+def without_titles(schema: object) -> object:
+    """A JSON schema with every "title" keyword removed and every constraint kept.
+
+    Keys under "properties", "patternProperties" and "$defs" are names, not keywords,
+    so a property that is itself called "title" survives.
+    """
+    if isinstance(schema, list):
+        return [without_titles(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    named = ("properties", "patternProperties", "$defs")
+    return {
+        key: (
+            {n: without_titles(s) for n, s in value.items()}
+            if key in named and isinstance(value, dict)
+            else without_titles(value)
+        )
+        for key, value in schema.items()
+        if key != "title"
+    }
+
+
+def test_without_titles_drops_labels_and_keeps_every_constraint() -> None:
+    base = models.Whoami.model_json_schema()
+    assert without_titles(base) == without_titles(
+        {**base, "title": "Renamed", "properties": dict(base["properties"])}
+    )
+    assert "title" not in json.dumps(without_titles(base))
+    # Each of these is a real change to the contract, and must still be a difference.
+    loose = {k: v for k, v in base.items() if k != "additionalProperties"}
+    assert without_titles(loose) != without_titles(base)
+    repatterned = json.loads(json.dumps(base))
+    repatterned["properties"]["user"]["pattern"] = ".*"
+    assert without_titles(repatterned) != without_titles(base)
+    optional = {**base, "required": base["required"][1:]}
+    assert without_titles(optional) != without_titles(base)
+    # A property named "title" is a name, not a label, and is kept.
+    named = {
+        "type": "object",
+        "properties": {"title": {"type": "string", "title": "T"}},
+    }
+    assert without_titles(named) == {
+        "type": "object",
+        "properties": {"title": {"type": "string"}},
+    }
 
 
 def test_the_upstream_routes_are_the_three_get_routes_and_no_others() -> None:
@@ -631,8 +686,14 @@ def test_a_body_over_the_limit_is_refused(api: FakeAPI) -> None:
 def test_only_post_to_the_one_path_with_no_query_is_served(api: FakeAPI) -> None:
     with running_service(api.served.url) as svc:
         headers = {"Host": "mcp.example.test", "Authorization": f"Bearer {TOKEN}"}
-        assert httpx.get(f"{svc.url}/mcp", headers=headers).status_code == 405
-        assert httpx.delete(f"{svc.url}/mcp", headers=headers).status_code == 405
+        # From mcp 2.4 the SDK's stateless transport answers 405 to these as well, so
+        # the status alone cannot show it was this service's guard that refused them.
+        # The guard's own answer can: plain text, and only POST allowed.
+        for refused in (httpx.get, httpx.delete):
+            r = refused(f"{svc.url}/mcp", headers=headers)
+            assert r.status_code == 405
+            assert r.text == "Method not allowed.", r.text
+            assert r.headers["allow"] == "POST"
         for path in ("/", "/mcp/", "/sse", "/api/agent/me", "/messages/", "/mcp/x"):
             assert httpx.get(f"{svc.url}{path}", headers=headers).status_code == 404
             assert httpx.post(f"{svc.url}{path}", headers=headers).status_code == 404

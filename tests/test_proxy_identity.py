@@ -390,7 +390,16 @@ def check_edge_body_cap(headers: dict[str, str]) -> None:
         f"HTTP {status}",
     )
 
-    big = [r for r in seen_by_upstream(headers) if r["path"] == "/api/projects/big"]
+    # The upstream records a request only when its read of the body ends, and that
+    # ends when Caddy tears the connection down, which can be after the client has
+    # its 413. Asking at once raced that, and lost on a CI runner ("upstream saw []").
+    # So wait, briefly, for the record; what it must say is unchanged.
+    deadline = time.monotonic() + 10
+    while True:
+        big = [r for r in seen_by_upstream(headers) if r["path"] == "/api/projects/big"]
+        if big or time.monotonic() > deadline:
+            break
+        time.sleep(0.1)
     check(
         "Caddy cut the over-size body off at the cap",
         bool(big) and big[-1]["read"] <= EDGE_BODY_CAP,

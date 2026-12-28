@@ -34,6 +34,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .bearer import bearer_token
 from .config import Settings
+from .logs import flush_dropped
 from .server import build_server, http_app, transport_security
 from .upstream import Message as Words
 from .upstream import Upstream
@@ -48,6 +49,8 @@ KNOWN_METHODS = frozenset({"GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS", "
 
 # The one content coding a request may carry (an HTTP value, RFC 9110).
 IDENTITY_CODING = "identity"
+# The ASGI message a server waits for before it stops (a protocol value, not ours).
+LIFESPAN_SHUTDOWN_COMPLETE = "lifespan.shutdown.complete"
 
 
 def _body_complete(message: MutableMapping[str, Any]) -> bool:
@@ -88,6 +91,17 @@ class Guard:
         self._security = TransportSecurityMiddleware(transport_security(settings))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":  # enum-ok: ASGI protocol value
+
+            async def stopping(message: MutableMapping[str, Any]) -> None:
+                # The last moment a stopping service can write: what the log bucket
+                # dropped and never said is said now (chai_mcp.logs.flush_dropped).
+                if message["type"] == LIFESPAN_SHUTDOWN_COMPLETE:
+                    flush_dropped()
+                await send(message)  # type: ignore[arg-type]
+
+            await self.app(scope, receive, stopping)
+            return
         if scope["type"] != "http":  # enum-ok: ASGI protocol value
             await self.app(scope, receive, send)
             return

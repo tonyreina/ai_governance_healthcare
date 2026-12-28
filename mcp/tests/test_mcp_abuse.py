@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import socket
 import time
 
@@ -480,6 +481,19 @@ def test_a_flood_of_bad_requests_is_a_bounded_amount_of_log() -> None:
     lines = svc.output.splitlines()
     assert len(lines) < 150, len(lines)
     assert any("records dropped" in line for line in lines)
+    # Every request is accounted for: written, or counted among the dropped. A flood
+    # that ends before the bucket refills has no record after it to carry the count,
+    # so this holds only because the stopping service says it (CI saw it lost).
+    entries = [json.loads(line) for line in lines]
+    # Only the flood's own lines: the harness's readiness probe comes first, in the burst.
+    written = sum(
+        e["logger"] == "chai.mcp.access" and e["msg"].startswith("POST /mcp ")
+        for e in entries
+    )
+    dropped = sum(
+        int(n) for e in entries for n in re.findall(r"(\d+) records dropped", e["msg"])
+    )
+    assert written + dropped == 300, (written, dropped, lines[-3:])
 
 
 def test_an_upstream_failure_logs_the_class_and_never_the_exception_text() -> None:
@@ -553,6 +567,88 @@ def test_a_burst_is_bounded_and_the_loss_is_said_once() -> None:
     bound._tokens = 1  # the burst is over: the next record says what was lost
     record = make_record("chai.mcp", "after")
     assert bound.filter(record) and "15 records dropped" in record.getMessage()
+
+
+def test_a_flood_that_ends_in_silence_still_says_what_it_lost() -> None:
+    """With no record after the flood, the count is said on its own once it is quiet."""
+    import threading
+
+    said: list[int] = []
+    done = threading.Event()
+    bound = Bound(
+        burst=2, rate=0.0, report=lambda n: (said.append(n), done.set()), quiet=0.05
+    )
+    kept = [bound.filter(make_record("chai.mcp", "x")) for _ in range(10)]
+    assert kept.count(True) == 2
+    assert done.wait(5), "the count of a flood that ended in silence was never said"
+    assert said == [8]
+    # Said once: a later flush has nothing left to say.
+    bound.flush()
+    assert said == [8]
+
+
+def test_shutdown_says_what_was_dropped_and_not_yet_said() -> None:
+    import io
+    import logging
+
+    from chai_mcp import logs
+
+    out = io.StringIO()
+    handler = configure_logging(out)
+    try:
+        logs._installed._quiet = 3600  # only the flush can say it within this test
+        log = logging.getLogger("chai.mcp.access")
+        for _ in range(80):
+            log.info("POST /mcp 400")
+        logs.flush_dropped()
+    finally:
+        logging.getLogger().removeHandler(handler)
+    lines = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert len(lines) == 51, len(lines)
+    assert lines[-1]["msg"] == "30 records dropped", lines[-1]
+    assert lines[-1]["logger"] == "chai.mcp"
+
+
+async def test_a_stopping_service_says_what_it_dropped() -> None:
+    """The app's lifespan shutdown flushes the count, because nothing after it can.
+
+    uvicorn re-raises SIGTERM once it has shut down, so atexit never runs in a stopped
+    container: the lifespan is the last moment the service can write.
+    """
+    import io
+    import logging
+
+    from chai_mcp import logs
+    from chai_mcp.asgi import create_app
+
+    from .harness import settings_for
+
+    out = io.StringIO()
+    handler = configure_logging(out)
+    try:
+        logs._installed._quiet = 3600  # only the shutdown can say it within this test
+        log = logging.getLogger("chai.mcp.access")
+        for _ in range(60):
+            log.info("POST /mcp 400")
+        assert "records dropped" not in out.getvalue()
+        app = create_app(settings_for("http://127.0.0.1:9"))
+        incoming = iter(({"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}))
+        sent: list[str] = []
+
+        async def receive() -> dict:
+            return next(incoming)
+
+        async def send(message: dict) -> None:
+            sent.append(message["type"])
+
+        await app(
+            {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send
+        )
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert sent[-1] == "lifespan.shutdown.complete", sent
+    last = json.loads(out.getvalue().splitlines()[-1])
+    assert last["msg"] == "10 records dropped", last
 
 
 def test_the_root_logger_is_quiet_and_only_our_access_line_is_info() -> None:

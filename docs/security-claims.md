@@ -2431,6 +2431,8 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
   `mcp/tests/test_mcp_abuse.py::test_a_hostile_request_cannot_write_a_line_or_a_marker_into_the_log`
   `mcp/tests/test_mcp_abuse.py::test_a_small_request_cannot_make_a_large_log`
   `mcp/tests/test_mcp_abuse.py::test_a_flood_of_bad_requests_is_a_bounded_amount_of_log`
+  `mcp/tests/test_mcp_abuse.py::test_a_flood_that_ends_in_silence_still_says_what_it_lost`
+  `mcp/tests/test_mcp_abuse.py::test_a_stopping_service_says_what_it_dropped`
   `mcp/tests/test_mcp_abuse.py::test_an_upstream_failure_logs_the_class_and_never_the_exception_text`
   `mcp/tests/test_mcp_abuse.py::test_only_our_own_loggers_may_say_anything`
   `mcp/tests/test_mcp_abuse.py::test_a_traceback_is_reduced_to_its_class`

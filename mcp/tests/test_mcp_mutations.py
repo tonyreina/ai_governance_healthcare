@@ -547,6 +547,22 @@ MUTANTS: tuple[Mutant, ...] = (
         suite=ABUSE,
     ),
     Mutant(
+        "a flood that ends in silence never says what it lost",
+        "chai_mcp/logs.py",
+        "                self._schedule()\n",
+        "",
+        ("test_a_flood_that_ends_in_silence_still_says_what_it_lost",),
+        suite=ABUSE,
+    ),
+    Mutant(
+        "a stopping service keeps the count of what it dropped",
+        "chai_mcp/asgi.py",
+        "                    flush_dropped()\n",
+        "                    pass\n",
+        ("test_a_stopping_service_says_what_it_dropped",),
+        suite=ABUSE,
+    ),
+    Mutant(
         "a client's path is logged",
         "chai_mcp/asgi.py",
         'seen = scope["path"] if scope["path"] in KNOWN_PATHS else "(other)"',

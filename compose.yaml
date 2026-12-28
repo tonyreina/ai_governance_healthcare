@@ -120,7 +120,7 @@ services:
   #   POST   /api/projects/{id}           create, 409 if it exists
   #   PATCH  /api/projects/{id}           deep merge (arrays replace)
   #   DELETE /api/projects/{id}           project + its log
-  #   GET    /api/projects/{id}/log       newest 60, desc by .at
+  #   GET    /api/projects/{id}/log       newest 60, in the order appended
   #   POST   /api/projects/{id}/log       append one entry
   #   GET    /api/events                  text/event-stream, one event per change
   # ---------------------------------------------------------------------------

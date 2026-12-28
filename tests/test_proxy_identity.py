@@ -283,6 +283,23 @@ def get(path: str, headers: dict[str, str]) -> tuple[int, str]:
     return status, body
 
 
+def compose_caddy_image() -> str:
+    """The caddy:2 image compose.yaml pins, digest and all.
+
+    The checks ran the bare `caddy:2` tag, so CI tested whatever Caddy was newest
+    that day, not the one the stack ships: Caddy v2.11.9 changed how the body cap
+    refuses, and only CI saw it (D-110).
+    """
+    compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    m = re.search(r"image:\s*(caddy:2@sha256:[0-9a-f]{64})", compose)
+    if not m:
+        raise SystemExit("compose.yaml pins no caddy:2 image by digest")
+    return m.group(1)
+
+
+CADDY_IMAGE = compose_caddy_image()
+
+
 def start_caddy(workdir: Path, env: dict[str, str]) -> None:
     docker("rm", "-f", CADDY)
     args = [
@@ -305,7 +322,7 @@ def start_caddy(workdir: Path, env: dict[str, str]) -> None:
     ]
     for key, value in env.items():
         args += ["-e", f"{key}={value}"]
-    args.append("caddy:2")
+    args.append(CADDY_IMAGE)
     docker(*args)
     for _ in range(40):
         try:
@@ -349,18 +366,21 @@ def check_edge_body_cap(headers: dict[str, str]) -> None:
     proves nothing about the edge. What distinguishes them is what the upstream
     was able to read.
 
-    Note what Caddy's `request_body max_size` does and does not do. It does NOT
-    reject on Content-Length before dialing: the upstream still sees the
-    request line and headers, and `reverse_proxy` streams the body into it.
-    What the directive installs is a reader that stops dead at the cap -- so
-    the upstream reads at most 2,000,000 bytes, never the complete document,
-    the connection is torn down under it, and the client gets 413. The
-    guarantee is therefore "no handler ever receives a whole over-size body",
-    which is the one that matters: the oversized write cannot happen, and the
-    append-only copy of it in project_version cannot happen either.
+    What Caddy's `request_body max_size` does has changed between releases, and
+    either is the guarantee that matters: no handler ever receives a whole
+    over-size body, so the oversized write cannot happen, and neither can its
+    append-only copy in project_version.
 
-    Asserting "the upstream never saw the request at all" would be a stricter
-    claim than Caddy makes, and would start failing the day someone looks.
+    * Up to v2.11.7 it did not reject on Content-Length before dialing: the
+      upstream saw the request line and headers, `reverse_proxy` streamed the
+      body into it through a reader that stops dead at the cap, the connection
+      was torn down under it, and the client got 413.
+    * v2.11.9 refuses before dialing: the upstream never sees the request, and
+      the client gets 413, or, if it is still sending, a connection Caddy
+      closes under it (D-110).
+
+    Without the cap the upstream reads the whole body and answers 200, which
+    fails both ways; tests/test_proxy_identity_mutations.py breaks it to show so.
     """
     under = b"a" * 4096
     status, _, _ = request(
@@ -378,36 +398,40 @@ def check_edge_body_cap(headers: dict[str, str]) -> None:
     )
 
     over = b"a" * (EDGE_BODY_CAP + 512 * 1024)
-    status, _, _ = request(
-        "/api/projects/big",
-        {**headers, "Content-Type": "application/json"},
-        method="POST",
-        body=over,
-    )
+    try:
+        status, _, _ = request(
+            "/api/projects/big",
+            {**headers, "Content-Type": "application/json"},
+            method="POST",
+            body=over,
+        )
+    except urllib.error.URLError as exc:
+        # Caddy answered before the body was all sent and closed the connection.
+        if not isinstance(exc.reason, (BrokenPipeError, ConnectionResetError)):
+            raise
+        status = None
     check(
         f"a body over {EDGE_BODY_CAP} bytes is refused",
-        status == 413,
+        status in (413, None),
         f"HTTP {status}",
     )
 
-    # The upstream records a request only when its read of the body ends, and that
-    # ends when Caddy tears the connection down, which can be after the client has
-    # its 413. Asking at once raced that, and lost on a CI runner ("upstream saw []").
-    # So wait, briefly, for the record; what it must say is unchanged.
-    deadline = time.monotonic() + 10
+    # When Caddy streams the body, the upstream records the request only once its
+    # read ends, which can be after the client has its answer: wait briefly for it.
+    deadline = time.monotonic() + 5
     while True:
         big = [r for r in seen_by_upstream(headers) if r["path"] == "/api/projects/big"]
         if big or time.monotonic() > deadline:
             break
         time.sleep(0.1)
     check(
-        "Caddy cut the over-size body off at the cap",
-        bool(big) and big[-1]["read"] <= EDGE_BODY_CAP,
+        "Caddy cut the over-size body off at the cap, or never forwarded it",
+        not big or big[-1]["read"] <= EDGE_BODY_CAP,
         f"upstream read {big[-1]['read'] if big else None} of {len(over)}",
     )
     check(
         "the API never receives a complete over-size body",
-        bool(big) and big[-1]["truncated"],
+        not big or big[-1]["truncated"],
         f"upstream saw {big[-1:]}",
     )
 
@@ -1109,7 +1133,7 @@ def start_gate(workdir: Path, env: dict[str, str]) -> None:
     ]
     for key, value in env.items():
         args += ["-e", f"{key}={value}"]
-    args.append("caddy:2")
+    args.append(CADDY_IMAGE)
     docker(*args)
     for _ in range(40):
         try:

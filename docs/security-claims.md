@@ -240,7 +240,8 @@ honestly as `unenforced`. See [CLAUDE.md](https://github.com/tonyreina/ai_govern
   record: kilobytes."
 - **Status:** enforced
 - **Enforced by:**
-  `tests/test_proxy_identity.py::Caddy cut the over-size body off at the cap`
+  `tests/test_proxy_identity.py::Caddy cut the over-size body off at the cap, or never forwarded it`
+  `tests/test_proxy_identity.py::the API never receives a complete over-size body`
   `server/tests/test_api_hardening.py::test_body_limit_rejects_large_payloads`
   `server/tests/test_api_hardening.py::TestBodyLimitDoesNotBuffer::test_an_oversize_chunked_body_is_rejected`
 

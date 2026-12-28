@@ -61,14 +61,27 @@ def caddy(image: str, *args: str) -> str:
     return out.stdout.strip()
 
 
-def go_jose_v4(image: str) -> tuple[int, ...]:
-    """The go-jose v4 version compiled into the image's Caddy, as a tuple."""
+def module_version(image: str, module: str) -> tuple[int, ...]:
+    """A Go module's version compiled into the image's Caddy, as a tuple."""
     out = caddy(image, "build-info")
-    m = re.search(r"go-jose/go-jose/v4\s+v(\d+)\.(\d+)\.(\d+)", out)
+    m = re.search(re.escape(module) + r"\s+v(\d+)\.(\d+)\.(\d+)", out)
     return tuple(int(x) for x in m.groups()) if m else ()
 
 
-GO_JOSE_FIXED = (4, 1, 6)  # CVE-2026-116587
+def go_jose_v4(image: str) -> tuple[int, ...]:
+    """The go-jose v4 version compiled into the image's Caddy, as a tuple."""
+    return module_version(image, "github.com/go-jose/go-jose/v4")
+
+
+# CVE-2026-116587. Raised by the build until Caddy v2.11.9 began requiring it (D-110),
+# so a vulnerable go-jose can no longer be built to show this fail: it now guards
+# against a release that goes back.
+GO_JOSE_FIXED = (4, 1, 6)
+# The modules raised past what Caddy pins, and the release that fixes each (D-110).
+RAISED = {
+    "golang.org/x/net": (0, 64, 0),  # CVE-2026-78661, CVE-2026-97044
+    "github.com/klauspost/compress": (1, 20, 2),  # CVE-2026-116591
+}
 
 
 def main() -> int:
@@ -104,6 +117,10 @@ def main() -> int:
         go_jose_v4(TAG) >= GO_JOSE_FIXED,
         f"{go_jose_v4(TAG)}",
     )
+
+    for module, fixed in RAISED.items():
+        got = module_version(TAG, module)
+        check(f"{module} is at the release that fixes it", got >= fixed, f"{got}")
 
     print("It runs as it would in the cloud")
     docker("rm", "-f", NAME)
@@ -160,26 +177,28 @@ def main() -> int:
         )
         docker("rmi", "-f", f"{TAG}-older")
 
-    print("A vulnerable go-jose is noticed (mutation)")
-    jose = docker(
+    print("A vulnerable klauspost/compress is noticed (mutation)")
+    zstd = docker(
         "build",
         "-f",
         "proxy/Dockerfile",
         "--build-arg",
-        "GO_JOSE_VERSION=v4.1.5",
+        "KLAUSPOST_COMPRESS_VERSION=v1.20.1",
         "-t",
-        f"{TAG}-jose",
+        f"{TAG}-zstd",
         str(ROOT),
     )
-    if jose.returncode != 0:
-        check("an image built with the old go-jose builds", False, jose.stderr[-400:])
+    if zstd.returncode != 0:
+        check("an image built with the old compress builds", False, zstd.stderr[-400:])
     else:
+        module = "github.com/klauspost/compress"
+        got = module_version(f"{TAG}-zstd", module)
         check(
-            "an image built with go-jose v4.1.5 fails the go-jose check",
-            go_jose_v4(f"{TAG}-jose") < GO_JOSE_FIXED,
-            f"{go_jose_v4(f'{TAG}-jose')}",
+            "an image built with klauspost/compress v1.20.1 fails its check",
+            bool(got) and got < RAISED[module],
+            f"{got}",
         )
-        docker("rmi", "-f", f"{TAG}-jose")
+        docker("rmi", "-f", f"{TAG}-zstd")
 
     print()
     if failures:
